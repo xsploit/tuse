@@ -87,9 +87,11 @@ with sync_playwright() as pw:
         assert old.is_disabled() and old.get_attribute('aria-pressed') == 'false'
         page.fill('#message', 'Draft the checklist')
         page.keyboard.press('Enter')
-        page.get_by_text('Here is a mock reply',exact=False).first.wait_for()
+        # the reply to this message (older replies say the same words)
+        newest = page.locator('article.turn', has_text='Draft the checklist').last
+        newest.get_by_text('Here is a mock reply',exact=False).wait_for()
         # the newest reply's answers can be tapped; the picked one gets the tick
-        page.get_by_role('button',name='Show a shorter version',exact=True).last.click()
+        newest.get_by_role('button',name='Show a shorter version',exact=True).click()
         page.locator('.quick.picked',has_text='Show a shorter version').wait_for()
         with page.expect_download() as download:
             page.get_by_role('button',name='Download workshop-notes.txt',exact=True).click()
@@ -101,6 +103,18 @@ with sync_playwright() as pw:
         page.get_by_text('Read the attached demo.',exact=True).wait_for()
         # times are on the Pi's clock (UTC-7 in the mock), whatever zone the browser is in
         assert page.evaluate("time(0)") == '5:00 PM', page.evaluate("time(0)")
+        # a sent message shows at once, at the bottom, as your blue bubble, before the Pi has answered
+        held = []
+        page.route('**/api/rpc', lambda route: held.append(route) if 'task.submit' in (route.request.post_data or '') else route.continue_())
+        page.get_by_role('textbox',name='Message',exact=True).fill('Shown before the Pi answers.')
+        page.get_by_role('button',name='Send',exact=True).click()
+        last = page.locator('#content > article.turn').last
+        expect(last.locator('.bubble.user')).to_have_text('Shown before the Pi answers.')
+        assert held and page.locator('#message').input_value() == ''
+        held[0].continue_()
+        page.unroute('**/api/rpc')
+        page.locator('article.turn.sending').wait_for(state='detached')
+        assert page.locator('article.turn', has_text='Shown before the Pi answers.').count() == 1
         # while it thinks: three dots; the reply then fades in where they were
         page.get_by_role('textbox',name='Message',exact=True).fill('Think slowly about this.')
         page.get_by_role('button',name='Send',exact=True).click()

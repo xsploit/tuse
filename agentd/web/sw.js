@@ -40,7 +40,8 @@ self.addEventListener('notificationclick', event => {
     // an answer button: kept here for the app to send. Never in the address, so no link can send words for you.
     if (say) await (await caches.open('tuse-answer')).put('/answer', new Response(JSON.stringify({chat: data.chat || 'main', say, at: Date.now()})));
     const windows = await self.clients.matchAll({type: 'window', includeUncontrolled: true});
-    const open = windows.find(w => new URL(w.url).origin === url.origin);
+    // the app itself, not a leftover sign-in page from the same address
+    const open = windows.find(w => { const u = new URL(w.url); return u.origin === url.origin && u.pathname === '/'; });
     if (open) {
       open.postMessage({open: url.pathname + url.search, answer: Boolean(say)});
       return open.focus();

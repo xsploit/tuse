@@ -372,6 +372,8 @@ impl Broker {
             "file.get" => {
                 let it = self.item(id).filter(|i| i["kind"] == "file").context("no such file")?;
                 let data = tokio::fs::read(self.files_dir().join(s(&it, "id"))).await.context("file is missing")?;
+                // a library file is the human's: the task that fetched it now holds private data
+                if brain { self.taint(s(p, "task"), "library".into()); }
                 json!({"name": it["title"], "mime": it["data"]["mime"], "data": B64.encode(data)})
             }
 
@@ -384,14 +386,24 @@ impl Broker {
                 json!({
                     "exported": now(), "format": "tuse-export-1",
                     "chats": self.store.q("SELECT id,created,title,archived FROM chats ORDER BY created", params![]),
-                    "messages": self.store.q("SELECT id,chat_id,created,source,prompt,result,status,reaction FROM tasks WHERE parent='' AND source NOT IN ('triage','job') ORDER BY created", params![]),
+                    // the newest 5,000 messages, each up to 20,000 characters: one export must fit in the Pi's memory
+                    "messages": self.store.q("SELECT * FROM (SELECT id,chat_id,created,source,substr(prompt,1,20000) prompt,substr(result,1,20000) result,status,reaction FROM tasks WHERE parent='' AND source NOT IN ('triage','job') ORDER BY created DESC LIMIT 5000) ORDER BY created", params![]),
                     "memory": self.store.q("SELECT key,value,updated FROM memory ORDER BY key", params![]),
                     "goals": self.store.q("SELECT id,created,text,status,every_s,at_hhmm,once_at,parent FROM goals ORDER BY created", params![]),
-                    "library": self.store.q("SELECT id,created,updated,kind,title,CASE WHEN kind='file' THEN '' ELSE body END body,data,status FROM items WHERE kind<>'secret_request' ORDER BY created", params![]),
+                    "library": self.store.q("SELECT * FROM (SELECT id,created,updated,kind,title,CASE WHEN kind='file' THEN '' ELSE substr(body,1,200000) END body,data,status FROM items WHERE kind<>'secret_request' ORDER BY created DESC LIMIT 2000) ORDER BY created", params![]),
                     "settings": settings,
                 })
             }
-            "memory.reset" => { need_human()?; let n = self.store.exec("DELETE FROM memory", params![]); self.store.log("memory", "reset", &json!({"removed": n})); json!({"removed": n}) }
+            "memory.reset" => {
+                need_human()?;
+                // everything it learned about the human: facts, people pages and the daily notes it keeps,
+                // and the hourly memory job does not learn it again from what was said before now
+                let n = self.store.exec("DELETE FROM memory", params![]);
+                let pages = self.store.exec("DELETE FROM items WHERE kind IN ('person','day')", params![]);
+                self.set_setting("memory_reset_at", &now().to_string());
+                self.store.log("memory", "reset", &json!({"removed": n, "pages": pages}));
+                json!({"removed": n, "pages": pages})
+            }
             "rules.reset" => { need_human()?; json!({"removed": self.store.exec("DELETE FROM rules", params![])}) }
             // when the agent asks first: only for risky actions (the default) or always, for apps and for websites
             "permissions.defaults" => json!({"connector_default": if self.setting("connector_default") == "always" { "always" } else { "risky" },
@@ -606,7 +618,9 @@ impl Broker {
         if j.id == "mail" { return self.watch_mail().await; }
         if j.id == "briefings" { return self.briefings().await; }
         // only the human's own words: web pages and tool output must not reach long-term state
-        let said = self.store.q(&format!("SELECT created,prompt FROM tasks WHERE source NOT IN {AGENT_SOURCES} AND source NOT IN ('voice','card') ORDER BY created DESC LIMIT 40"), params![]);
+        // nothing said before the human last cleared its memory
+        let since = self.setting("memory_reset_at").parse::<f64>().unwrap_or(0.0);
+        let said = self.store.q(&format!("SELECT created,prompt FROM tasks WHERE source NOT IN {AGENT_SOURCES} AND source NOT IN ('voice','card') AND created>? ORDER BY created DESC LIMIT 40"), params![since]);
         if said.is_empty() { return Ok("no conversation yet".into()); }
         let said: Vec<String> = said.iter().rev().map(|r| format!("- [{}] {}", local_date(r["created"].as_f64().unwrap_or(0.0)), clip(s(r, "prompt"), 600))).collect();
         let known = match j.id {
@@ -896,7 +910,7 @@ Start with 'URGENT:' only if waiting until tomorrow would do real harm. If nothi
         if more { " There may be more new mail than listed." } else { "" }, fence(&rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n")))
 }
 
-/// Runs due jobs one at a time. Model-backed jobs are skipped when the human said nothing
+/// Starts due jobs, each in its own task. Model-backed jobs are skipped when the human said nothing
 /// new since their last run (briefings: when no goal has news), so an idle Pi costs nothing.
 pub async fn scheduler(b: Arc<Broker>) {
     b.seed_skills();
@@ -908,7 +922,10 @@ pub async fn scheduler(b: Arc<Broker>) {
             let last = r["last_run"].as_f64().unwrap_or(0.0);
             if r["enabled"].as_i64() == Some(0) || now() - last < j.every_s { continue; }
             if !["heartbeat", "mail", "briefings"].contains(&j.id) && !b.human_spoke_since(last) { continue; }
-            b.run_job(j).await;
+            // each on its own: a slow briefing must not hold up the mail check or the heartbeat
+            // (run_job skips a job that is still running)
+            let b = b.clone();
+            tokio::spawn(async move { b.run_job(j).await });
         }
         tokio::time::sleep(Duration::from_secs(60)).await;
     }
@@ -1005,6 +1022,10 @@ mod tests {
         assert!(b.handle(&pi(), "file.put", json!({"name": "../a/b.txt", "data": "aGk="})).await.is_err());
         let f = b.handle(&pi(), "file.put", json!({"name": "b.txt", "mime": "text/plain", "data": "aGk="})).await.unwrap();
         assert_eq!(b.handle(&Caller::Brain, "file.get", json!({"id": f["id"]})).await.unwrap()["data"], "aGk=");
+        // fetching one of the human's files makes the task hold private data, as reading their mail does
+        assert!(!b.policy.is_tainted("t-lib"));
+        b.handle(&Caller::Brain, "file.get", json!({"id": f["id"], "task": "t-lib"})).await.unwrap();
+        assert!(b.policy.is_tainted("t-lib"), "a library file is private");
         b.handle(&pi(), "task.submit", json!({"prompt": "see file", "attachments": [f["id"]]})).await.unwrap();
         let m = b.handle(&pi(), "chat.messages", json!({})).await.unwrap();
         assert_eq!(m[0]["attachments"][0]["name"], "b.txt");

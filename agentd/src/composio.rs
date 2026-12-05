@@ -164,7 +164,9 @@ fn pin_tool(t: &Value, toolkit: &str) -> Option<Value> {
     let tags: Vec<&str> = t["tags"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).collect();
     let read_only = read_only_action(slug, toolkit, &tags);
     let description = s(t, "description").chars().take(1500).collect::<String>();
-    let version = s(t, "version").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(40).collect::<String>();
+    let version = s(t, "version").chars().filter(|c| c.is_ascii_alphanumeric() || ['_', '.', '-'].contains(c)).take(40).collect::<String>();
+    // "latest" names no fixed release: such an action is kept without a version, and so cannot run
+    let version = if pinned_version(&version) { version } else { String::new() };
     // the version is kept (and run) but not hashed: it is a release stamp that moves for the whole app
     let basis = json!([slug, description, t["input_parameters"], read_only]).to_string();
     Some(json!({"name": slug, "description": description, "schema": t["input_parameters"], "read_only": read_only, "version": version,
@@ -196,10 +198,13 @@ pub async fn tool(http: &reqwest::Client, r: &Route, toolkit: &str, slug: &str, 
     pin_tool(&v, toolkit).context("Composio sent an action without a name")
 }
 
+/// A real release stamp, not empty and not "latest".
+pub fn pinned_version(v: &str) -> bool { !v.is_empty() && !v.eq_ignore_ascii_case("latest") }
+
 /// Run an action, at the version the human reviewed, for this connection. Errors carry the app's own message.
 pub async fn execute(http: &reqwest::Client, r: &Route, slug: &str, version: &str, args: &Value) -> anyhow::Result<Value> {
     // only the version the human reviewed: never "latest", which may be something else
-    if version.is_empty() { bail!("this action has no version on record; review the app's tools in Settings > Accounts"); }
+    if !pinned_version(version) { bail!("this action has no version on record; review the app's tools in Settings > Accounts"); }
     let body = json!({"arguments": if args.is_object() { args.clone() } else { json!({}) }, "connected_account_id": r.account, "user_id": r.user, "version": version});
     let v = answer(r.headers(http.post(format!("{}/tools/execute/{slug}", api()))).json(&body)).await?;
     // the app's own words come from outside
@@ -210,6 +215,14 @@ pub async fn execute(http: &reqwest::Client, r: &Route, slug: &str, version: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn only_a_real_release_is_pinned() {
+        let t = |v: &str| pin_tool(&json!({"slug": "GITHUB_LIST_REPOSITORIES", "description": "List", "input_parameters": {}, "version": v}), "github").unwrap()["version"].as_str().unwrap().to_string();
+        assert_eq!(t("20261203_01"), "20261203_01");
+        assert_eq!(t("1.2-beta"), "1.2-beta", "dots and dashes are part of the stamp");
+        assert_eq!(t("latest"), "", "latest is no release: the action cannot run until reviewed");
+        assert_eq!(t("LATEST"), "");
+        assert!(!pinned_version("") && !pinned_version("Latest") && pinned_version("20261203_01"));
+    }
     #[test] fn reading_and_changing_actions() {
         for (r, app) in [("GITHUB_LIST_REPOSITORIES_FOR_THE_AUTHENTICATED_USER", "github"), ("SLACK_FETCH_CONVERSATION_HISTORY", "slack"), ("GOOGLEDRIVE_FIND_FILE", "googledrive"), ("DISCORD_GET_MY_USER", "discord")] { assert!(reads_only(r, app), "{r}"); }
         for (w, app) in [("GITHUB_CREATE_AN_ISSUE", "github"), ("SLACK_SEND_MESSAGE", "slack"), ("GMAIL_LIST_AND_DELETE", "gmail"), ("SPOTIFY_GET_AND_PLAY", "spotify"),

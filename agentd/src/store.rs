@@ -168,7 +168,8 @@ impl Store {
         self.exec("INSERT INTO tasks(id,created,updated,source,prompt,role,status,proactive,allow_actions,goal_id,parent,chat_id,attachments,tainted)
                    VALUES(?,?,?,?,?,?,'queued',?,?,?,?,?,?,?)",
                   params![id, t, t, source, prompt, role, proactive as i64, allow_actions as i64, goal_id, parent, chat, attachments, private as i64]);
-        self.task(&id).unwrap()
+        // a full SD card must not bring the broker down (panics abort): the task is reported as not saved
+        self.task(&id).unwrap_or_else(|| json!({"id": id, "status": "failed", "prompt": prompt, "source": source, "error": "the task could not be saved (is the disk full?)"}))
     }
     pub fn task(&self, id: &str) -> Option<Value> { self.one("SELECT * FROM tasks WHERE id=?", params![id]) }
     pub fn log(&self, task_id: &str, kind: &str, data: &Value) {

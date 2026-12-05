@@ -629,7 +629,7 @@ impl Run {
                 _ => c.call("item.list", json!({"kind": "skill"})).await?,
             }.to_string(),
             "library" => match g("action") {
-                "fetch" => save_to_library(&g("id"), &c.call("file.get", json!({"id": g("id")})).await?)?,
+                "fetch" => save_to_library(&g("id"), &c.call("file.get", json!({"id": g("id"), "task": self.task_id})).await?)?,
                 "save" => {
                     let data = tokio::fs::read(g("path")).await.with_context(|| format!("reading {}", g("path")))?;
                     let name = std::path::Path::new(g("path")).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();

@@ -27,7 +27,7 @@ h1{font-size:28px;font-weight:600} h2{font-size:18px} h3{font-size:16px}
 button,input,select,textarea{font:inherit;color:inherit;background:var(--raised);border:1px solid var(--line);border-radius:10px;padding:8px 12px;min-width:0}
 button,summary{cursor:pointer} button:hover{background:var(--surface-2)} button:disabled{opacity:.55;cursor:default}
 :focus-visible{outline:2px solid #79bfff;outline-offset:2px} [hidden]{display:none!important}
-.primary{background:#0074e8;border-color:var(--blue)} .danger,.notice{color:#ff8589}
+.primary{background:#0074e8;border-color:var(--blue);color:#fff} .danger,.notice{color:#ff8589}
 .muted,time,summary{color:var(--muted)} time,.small,.notice{font-size:.83rem}
 pre,.copy{white-space:pre-wrap;overflow-wrap:anywhere} pre{padding:10px;background:var(--bg);border-radius:8px}
 .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center} .spread{justify-content:space-between}
@@ -71,15 +71,16 @@ header{padding:14px clamp(14px,3vw,32px);border-bottom:1px solid var(--line)}
 .models button.on{outline:2px solid #0a9dff} .models small{display:block;color:var(--muted,var(--muted));margin-top:2px}
 #recorder{flex:1;grid-column:1/-1;display:flex;align-items:center;gap:12px;min-width:0} #recorder time{color:var(--muted,var(--muted));min-width:36px;font-variant-numeric:tabular-nums}
 #recorder .wave{flex:1;min-width:0;height:32px;display:flex;align-items:center;justify-content:flex-end;gap:3px;overflow:hidden;mask-image:linear-gradient(90deg,transparent,#000 8%,#000 94%,transparent)} #recorder .wave i{flex:0 0 3px;height:4px;border-radius:2px;background:#5aa7ff}
-#recorder button{flex:0 0 auto;border-radius:999px;width:36px;height:36px;padding:0;display:grid;place-items:center;background:#4a4a4c;border:0} #recorder button svg{width:18px;height:18px} #recorder .go{background:#0a9dff}
+#recorder button{flex:0 0 auto;border-radius:999px;width:36px;height:36px;padding:0;display:grid;place-items:center;background:#4a4a4c;border:0;color:#fff} #recorder button svg{width:18px;height:18px} #recorder .go{background:#0a9dff}
 #recorder .stop::before{content:'';width:13px;height:13px;border-radius:3px;background:#eee}
 #composer{border-top:1px solid var(--line);padding:12px clamp(14px,4vw,44px)}
 #composer .content{gap:7px}
 .compose{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;align-items:center;gap:6px;background:var(--surface);padding:5px}
 .compose textarea{background:none;border:0;resize:vertical;max-height:25dvh;min-height:40px}
 .turn{display:grid;gap:9px} .turn time{text-align:center}
+.turn.sending .bubble.user{opacity:.75}
 .bubble{border-radius:20px;background:var(--surface);padding:12px 16px;width:fit-content;max-width:92%;overflow-wrap:anywhere}
-.user{justify-self:end;background:#0074e8} .bubble>*+*{margin-top:8px}
+.user{justify-self:end;background:#0074e8;color:#fff} .bubble>*+*{margin-top:8px}
 .typing{display:flex;gap:6px;align-items:center;padding:15px 18px}.typing i{width:8px;height:8px;border-radius:50%;background:var(--muted);animation:dot 1.3s infinite ease-in-out}
 .typing i:nth-child(2){animation-delay:.18s}.typing i:nth-child(3){animation-delay:.36s}
 @keyframes dot{0%,60%,100%{opacity:.35;transform:none}30%{opacity:1;transform:translateY(-3px)}}
@@ -127,14 +128,14 @@ main.chat #page{padding-top:104px}
 main:not(.chat) .content{max-width:680px} main:not(.chat) header{width:100%;max-width:768px;margin:auto}
 #composer{border:0;padding-top:4px;padding-bottom:16px}
 .compose{background:var(--surface-2);border-radius:28px;padding:8px} .compose button{background:transparent;width:40px;height:40px;padding:0;display:grid;place-items:center}
-.compose button:hover{background:var(--surface-3)} .compose .ready{background:var(--blue)} .compose textarea{resize:none;field-sizing:content;padding:8px 4px}
+.compose button:hover{background:var(--surface-3)} .compose .ready{background:var(--blue);color:#fff} .compose textarea{resize:none;field-sizing:content;padding:8px 4px}
 .bubble{max-width:min(92%,620px);padding:14px 16px} .bubble ul,.bubble ol{margin:8px 0;padding-left:26px} .bubble li+li{margin-top:6px}
 .turn time{padding:10px 0}
 .quick{background:transparent;border:1px dashed #5a5a5e;border-radius:10px;padding:10px 12px}
 .quick.picked{border:2px solid var(--text);font-weight:650;display:flex;justify-content:space-between;align-items:center;gap:10px;opacity:1} .quick.picked::after{content:'✓';display:grid;place-items:center;width:22px;height:22px;flex:none;border-radius:50%;background:var(--text);color:var(--bg);font-size:13px;font-weight:800}
 .quick.faded{opacity:.4} .quick:disabled{cursor:default}
 .bubble{position:relative} .react{background:transparent;padding:2px 6px;color:var(--muted);min-height:28px} .react[aria-pressed=false]:not(:focus-visible){position:absolute;width:1px;height:1px;min-height:0;padding:0;overflow:hidden;clip-path:inset(50%)} .react[aria-pressed=true]{color:#ff5a5f}
-.approval{border:1px solid var(--surface-3);border-radius:20px;background:var(--surface);max-width:620px} .approval .row button{background:var(--surface-3)} .approval .row button:first-child{background:#0074e8}
+.approval{border:1px solid var(--surface-3);border-radius:20px;background:var(--surface);max-width:620px} .approval .row button{background:var(--surface-3)} .approval .row button:first-child{background:#0074e8;color:#fff}
 .item{display:grid;grid-template-columns:40px minmax(0,1fr) auto;gap:2px 14px;align-items:start;padding:10px 0;position:relative;overflow-wrap:anywhere}
 .item>.lead{grid-row:span 3;width:40px;height:40px;display:grid;place-items:center;font-size:24px;border-radius:12px}
 .item>.lead svg{width:20px;height:20px} .item>.lead.chip{background:var(--raised)} .item>.lead.round{border-radius:50%}
@@ -153,14 +154,14 @@ main:not(.chat) .content{max-width:680px} main:not(.chat) header{width:100%;max-
 .big button svg{width:16px;height:16px} .profile-head h2{font-size:22px;font-weight:600} .profile-head p{color:var(--muted)} .connected::before{content:'';display:inline-block;width:12px;height:12px;border-radius:50%;background:#3cb52e;margin-right:7px;vertical-align:-1px}
 .tabs{border-radius:999px;background:var(--raised)} .tabs button{display:grid;place-items:center;border-radius:999px;color:var(--muted);min-height:34px} .tabs button svg{width:20px;height:20px} .tabs button[aria-pressed=true]{background:var(--surface-3);color:var(--text)}
 .duo{display:grid;grid-template-columns:1fr 1fr;gap:12px}
-.duo button{aspect-ratio:1.1;border-radius:20px;border:0;display:flex;flex-direction:column;align-items:flex-start;text-align:left;padding:14px;font-weight:700}
+.duo button{aspect-ratio:1.1;border-radius:20px;border:0;display:flex;flex-direction:column;align-items:flex-start;text-align:left;padding:14px;font-weight:700;color:#fff}
 .duo button span{font:600 .62rem/1.6 ui-monospace,monospace;letter-spacing:.08em;opacity:.85} .duo button b{margin-top:auto;font:500 .85rem ui-monospace,monospace}
 .soul,.soul:hover{background:radial-gradient(circle at 80% 70%,#e2566b,#b3202f 45%,#8c1626)} .memory,.memory:hover{background:radial-gradient(circle at 80% 60%,#5d72e8,#2b2fb4 45%,#23298a)}
 .grid{grid-template-columns:repeat(auto-fill,minmax(230px,1fr))} .grid .card{padding:0;overflow:visible;border-radius:18px} .grid .preview{min-height:140px;border-radius:17px 17px 0 0;font-size:44px;margin:0} .grid .item{grid-template-columns:minmax(0,1fr) auto;padding:10px 12px;margin:0} .grid .sub{grid-column:1}
 .tabsrow button[aria-pressed=true]{background:var(--surface-3)}
 .file-card{position:relative;display:inline-flex;max-width:min(100%,300px);margin:4px 0}
 .file-open{display:flex;align-items:center;gap:10px;width:100%;min-width:0;padding:8px 12px 8px 8px;border-radius:14px;background:var(--surface-2);border:1px solid var(--line);text-align:left;color:inherit}
-.file-open:hover{background:var(--surface-2)} .file-badge{flex:none;display:grid;place-items:center;width:40px;height:46px;border-radius:8px;color:var(--text);font:700 .7rem/1 ui-sans-serif,system-ui;letter-spacing:.04em}
+.file-open:hover{background:var(--surface-2)} .file-badge{flex:none;display:grid;place-items:center;width:40px;height:46px;border-radius:8px;color:#fff;font:700 .7rem/1 ui-sans-serif,system-ui;letter-spacing:.04em}
 .file-words{display:grid;min-width:0;line-height:1.25} .file-words b{font-weight:600;font-size:.92rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap} .file-words small{color:var(--muted);font-size:.78rem}
 .file-image .file-open{flex-direction:column;align-items:stretch;padding:0;overflow:hidden;gap:0} .file-image img{display:block;width:100%;max-height:260px;object-fit:cover;background:#1f1f21}
 .file-image .file-badge{display:none} .file-image .file-words{padding:6px 10px 8px}
@@ -175,7 +176,7 @@ main:not(.chat) .content{max-width:680px} main:not(.chat) header{width:100%;max-
 .msg-menu.picker{width:min(340px,calc(100vw - 16px));padding:6px}
 .emoji-tabs{display:flex;gap:2px;padding:2px 2px 6px;border-bottom:1px solid var(--line);overflow-x:auto}
 .emoji-tab{width:34px;height:34px;min-height:0;padding:0;border-radius:50%;background:transparent;border:0;font-size:18px;flex:none}
-.emoji-tab:hover{background:var(--surface-3)} .emoji-grid{max-height:300px;overflow-y:auto;padding:4px 2px}
+.emoji-tab:hover{background:var(--surface-3)} .emoji-grid{max-height:min(300px,calc(100vh - 110px));overflow-y:auto;padding:4px 2px}
 .emoji-head{margin:8px 4px 4px;font-size:.78rem;color:var(--muted)} .emoji-cells{display:grid;grid-template-columns:repeat(8,1fr)}
 .emoji-cells .react-pick{width:100%;height:38px;border-radius:10px}
 .msg-menu{position:fixed;z-index:6;min-width:220px;max-width:calc(100vw - 16px);padding:8px;border-radius:18px;background:var(--surface-2);box-shadow:0 12px 34px #000b;display:grid;gap:2px}
@@ -743,13 +744,17 @@ async function loadChat() {
   const nearEnd = page.scrollHeight - page.scrollTop - page.clientHeight < 100;
   const secureCards = new Map([...target.querySelectorAll('[data-secret-request]')].map(node => [node.dataset.secretRequest, node]));
   const open = new Set([...target.querySelectorAll('details[open][data-key]')].map(node => node.dataset.key));
+  // a message that looks the same as before keeps its element: no flicker, photos are not redrawn
+  const before = new Map([...target.querySelectorAll(':scope > article.turn[id]')].map(node => [node.id, node]));
+  const look = node => node.outerHTML.replace(/ src="[^"]*"/g, '');
+  const keep = node => { const old = before.get(node.id); return old && look(old) === look(node) ? old : node; };
   target.replaceChildren();
   state.chatWorking = null;
   if (approvals.status === 'fulfilled') {
     state.approvals = new Map(approvals.value.map(entry => [entry.id, {...state.approvals.get(entry.id), ...entry}]));
   } else notice(target, approvals.reason);
   if (messages.status === 'fulfilled') {
-    const turns = messages.value.map((task, index, all) => taskTurn(task, open, all[index + 1]));
+    const turns = messages.value.map((task, index, all) => keep(taskTurn(task, open, all[index + 1])));
     target.append(...turns);
     if (!turns.length) target.append(el('p', 'muted', chat === 'main' ? 'Send a message to begin.' : 'Start a side chat'));
   } else notice(target, messages.reason);
@@ -763,9 +768,34 @@ async function loadChat() {
     }
   } else notice(target, requests.reason);
   if (drafts.status === 'fulfilled' && chat === 'main') target.append(...drafts.value.filter(item => item.status === 'new').map(textDraft));
-  if (nearEnd) page.scrollTop = page.scrollHeight;
+  // a message still on its way stays at the bottom, as sent, until the Pi lists it
+  const sending = state.sending;
+  if (sending && sending.chat === chat && !turnIds.has(sending.id)) target.append(sendingTurn(sending));
+  if (nearEnd || sending) page.scrollTop = page.scrollHeight;
   drawWho();
   drawComposer();
+}
+/** The bubble shown the moment Send is pressed, before the Pi has answered. */
+function sendingTurn(sending) {
+  const turn = el('article', 'turn sending');
+  turn.append(el('time', '', time(sending.at)));
+  const user = el('div', 'bubble user');
+  user.append(el('p', 'copy', sending.prompt));
+  if (sending.files) user.append(el('p', 'muted', sending.files + (sending.files === 1 ? ' file' : ' files')));
+  turn.append(user);
+  return turn;
+}
+/** Live events come many per second while a task works: redraw the chat at most once at a time. */
+function queueChat() {
+  if (state.chatTimer) return;
+  state.chatTimer = setTimeout(() => {
+    state.chatTimer = null;
+    if (state.chatLoading) { state.chatAgain = true; return; }
+    state.chatLoading = loadChat().catch(() => {}).finally(() => {
+      state.chatLoading = null;
+      if (state.chatAgain) { state.chatAgain = false; queueChat(); }
+    });
+  }, 250);
 }
 function taskTurn(task, open, next) {
   state.tasks.set(task.id, {...state.tasks.get(task.id), ...task, chat_id:state.chat});
@@ -931,22 +961,34 @@ function attachMenu(bubble, item) {
   bar.append(more);
   bubble.append(bar);
   // a long press does the same on a phone
-  let timer = null;
+  let timer = null, opened = false;
   bubble.addEventListener('touchstart', event => {
-    if (event.target.closest('button,a,input,textarea')) return;
+    clearTimeout(timer);
+    timer = null;
+    opened = false;
+    // a second finger is a pinch or a scroll, not a long press
+    if (event.touches.length > 1 || event.target.closest('button,a,input,textarea')) return;
     timer = setTimeout(() => {
       timer = null;
       if (!bubble.isConnected) return;
+      opened = true;
       navigator.vibrate?.(10);
-      // lifting the finger sends a click; it must not close the menu that just opened
-      const swallow = e => { e.stopPropagation(); e.preventDefault(); };
-      document.addEventListener('click', swallow, {capture:true, once:true});
-      setTimeout(() => document.removeEventListener('click', swallow, true), 700);
       messageMenu(bubble, item, 'both');
     }, 480);
   }, {passive:true});
   bubble.style.webkitTouchCallout = 'none';
-  for (const stop of ['touchend', 'touchmove', 'touchcancel']) bubble.addEventListener(stop, () => { clearTimeout(timer); timer = null; }, {passive:true});
+  for (const stop of ['touchmove', 'touchcancel']) bubble.addEventListener(stop, () => { clearTimeout(timer); timer = null; }, {passive:true});
+  bubble.addEventListener('touchend', () => {
+    clearTimeout(timer);
+    timer = null;
+    if (!opened) return;
+    opened = false;
+    // lifting the finger may send one click (iPhone does, Android often not): that click must not close
+    // the menu that just opened, but a real tap on the menu still works
+    const swallow = e => { if (!e.target.closest('.msg-menu')) { e.stopPropagation(); e.preventDefault(); } };
+    document.addEventListener('click', swallow, {capture:true, once:true});
+    setTimeout(() => document.removeEventListener('click', swallow, true), 350);
+  }, {passive:true});
   bubble.addEventListener('contextmenu', event => { if (window.matchMedia('(pointer: coarse)').matches) event.preventDefault(); });
 }
 function replyTo(raw) {
@@ -989,7 +1031,8 @@ function messageMenu(anchor, item, mode = 'both') {
       menu.classList.remove('pill');
       menu.classList.add('picker');
       place();
-      sections[0]?.focus?.();
+      // focus stays inside the picker, so Escape still closes it
+      tabs.querySelector('button')?.focus();
     }, 'react-pick');
     plus.setAttribute('aria-label', 'More reactions');
     tray.append(plus);
@@ -1007,7 +1050,8 @@ function messageMenu(anchor, item, mode = 'both') {
   function place() {
     const r = anchor.getBoundingClientRect(), w = menu.offsetWidth, h = menu.offsetHeight;
     menu.style.left = Math.max(8, Math.min(innerWidth - w - 8, r.right - w)) + 'px';
-    menu.style.top = (r.top - h - 6 > 8 ? r.top - h - 6 : Math.min(innerHeight - h - 8, r.bottom + 6)) + 'px';
+    // never above the top edge, even when the picker is taller than the room left (a phone held sideways)
+    menu.style.top = Math.max(8, r.top - h - 6 > 8 ? r.top - h - 6 : Math.min(innerHeight - h - 8, r.bottom + 6)) + 'px';
   }
   place();
   menu.addEventListener('keydown', event => { if (event.key === 'Escape') { close(); anchor.focus(); } });
@@ -1245,7 +1289,8 @@ async function shrinkImage(file) {
   let bitmap;
   try { bitmap = await createImageBitmap(file); } catch { return file; }
   const scale = Math.min(1, 2048 / Math.max(bitmap.width, bitmap.height));
-  if (scale === 1 && file.size < 1.5 * 1024 * 1024 && !heic) { bitmap.close?.(); return file; }
+  // small PNG, JPEG and WebP go as they are; other formats (AVIF, BMP...) are converted so the model can read them
+  if (scale === 1 && file.size < 1.5 * 1024 * 1024 && /^image\/(png|jpeg|webp)$/.test(file.type)) { bitmap.close?.(); return file; }
   const canvas = document.createElement('canvas');
   canvas.width = Math.round(bitmap.width * scale);
   canvas.height = Math.round(bitmap.height * scale);
@@ -1301,19 +1346,28 @@ async function submit(prompt, attachments, draft) {
   if (state.busy || state.uploads || (!prompt && !attachments.length)) return;
   const chat = state.chat;
   state.busy = true;
+  // shown at once, where it belongs: at the bottom, as a sent message
+  const sending = {chat, prompt, files:attachments.length, at:Date.now() / 1000, id:null};
+  state.sending = sending;
+  if (draft && $('message').value === draft.text) $('message').value = '';
   drawComposer();
+  if (state.page === 'Chat' && state.chat === chat) {
+    $('content').append(sendingTurn(sending));
+    $('page').scrollTop = $('page').scrollHeight;
+  }
   try {
     const task = await rpc('task.submit', {prompt, chat, attachments:attachments.map(file => file.id)});
-    if (draft && chat === state.chat) {
-      if ($('message').value === draft.text) $('message').value = '';
-      state.attachments = state.attachments.filter(file => !attachments.includes(file));
-    }
-    if (state.page === 'Chat' && state.chat === chat) {
-      await loadChat();
-      $('page').scrollTop = $('page').scrollHeight;
-    }
+    sending.id = task?.id || task;
+    if (draft && chat === state.chat) state.attachments = state.attachments.filter(file => !attachments.includes(file));
+    if (state.page === 'Chat' && state.chat === chat) await loadChat();
     return task;
+  } catch (error) {
+    // not sent: give the words back
+    if (draft && chat === state.chat && !$('message').value) $('message').value = draft.text;
+    throw error;
   } finally {
+    if (state.sending === sending) state.sending = null;
+    document.querySelector('.turn.sending')?.remove();
     state.busy = false;
     drawComposer();
   }
@@ -1562,7 +1616,8 @@ function showSpace(item) {
 }
 async function openSpace(id) { showSpace(await rpc('item.get', {id})); }
 function addLibrary(kind) {
-  if (kind === 'file') return $('files').click();
+  // the chat's Camera or Photos choice may have narrowed the picker: a library file can be anything
+  if (kind === 'file') { $('files').accept = ''; $('files').removeAttribute('capture'); return $('files').click(); }
   editor('Create ' + kind, {title:['Name', ''], body:[kind === 'space' ? 'HTML' : kind === 'person' ? 'What to remember' : 'Instructions', '', 'textarea']}, values => {
     if (!values.title.trim()) throw new Error('Enter a name.');
     return change('item.add', {kind, ...values, data: kind === 'space' ? {icon:'◈'} : {}}, refreshLive);
@@ -1583,7 +1638,7 @@ function drawLibrary(target) {
   target.append(tabs, grid);
   return section(grid, 'item.list', {kind}, items => list(grid, items, 'No ' + state.library.toLowerCase() + ' yet.', item => {
     const preview = el('div', 'preview', item.data?.icon || ({skill:'◇', file:'▤', person:'☺', day:'☰'}[kind] || '◈'));
-    const open = kind === 'file' ? fileButton({...item, name:item.title}) : button(item.title, async () => {
+    const open = kind === 'file' ? fileButton({...item, name:item.title, mime:item.data?.mime, size:item.data?.size}) : button(item.title, async () => {
       if (kind === 'space') return openSpace(item.id);
       const entry = await rpc('item.get', {id:item.id});
       const body = el('div');
@@ -1835,7 +1890,7 @@ function drawAccounts(target) {
       const featured = presets.filter(p => ['gmail', 'outlook', 'google_calendar'].includes(p.id));
       const shelf = (title, tiles) => { const g = el('div', 'app-grid'); g.append(...tiles); body.append(el('h3', 'shelf-head', title), g); };
       shelf('Featured', featured.map(p => appTile(p.title.replace(/ \(.*/, ''), p.id === 'google_calendar' ? 'Events and scheduling' : 'Mail' + (p.id === 'outlook' ? ' and calendar' : ''),
-        () => connectDialog(p), have.has(p.kind || p.id))));
+        () => connectDialog(p), have.has(p.id))));
       for (const [title, apps] of APP_SHELF) shelf(title, apps.map(([slug, name, sub]) => appTile(name, sub, () => appSignIn({kind:'app', toolkit:slug, title:name}), have.has(name.toLowerCase()))));
       const rest = presets.filter(p => !['gmail', 'outlook', 'google_calendar'].includes(p.id));
       body.append(row(button('Search all apps…', appSearch, 'primary'), ...rest.map(p => button(p.title, () => connectDialog(p))), button('Other MCP service', () => connectDialog({id:'custom', kind:'custom', title:'Other MCP service'}))));
@@ -2139,6 +2194,9 @@ async function sendNotificationAnswer() {
     const box = await caches.open('tuse-answer');
     const kept = await box.match('/answer');
     if (!kept) return;
+    // a send already under way would make this one a no-op: wait for it rather than lose the answer
+    for (let i = 0; i < 40 && (state.busy || state.uploads); i++) await new Promise(resolve => setTimeout(resolve, 250));
+    if (state.busy || state.uploads) return;
     await box.delete('/answer');
     const {chat, say, at} = await kept.json();
     if (typeof say !== 'string' || !say.trim() || !(Date.now() - at < 120000) || !/^[\w-]{1,80}$/.test(chat)) return;
@@ -2470,8 +2528,9 @@ function drawSettings(target) {
   const part = title => group(target, title);
   switch (key) {
     case 'accounts': {
-      const accounts = el('div', 'stack'), connectors = part('Token connectors');
+      const accounts = el('div', 'stack');
       target.append(accounts);
+      const connectors = part('Token connectors');
       return Promise.all([drawAccounts(accounts),
         section(connectors, 'connector.list', {}, rows => list(connectors, rows, 'No connectors installed.', connectorCard))]);
     }
@@ -3133,7 +3192,7 @@ function handleEvent(entry) {
       return;
     default: return;
   }
-  if (state.page === 'Chat') loadChat();
+  if (state.page === 'Chat') queueChat();
   if (['approval_requested','approval_resolved'].includes(entry.event) && state.panel === 'Approvals' ||
       ['task','task_status'].includes(entry.event) && state.panel === 'Activity') refreshPanel();
 }

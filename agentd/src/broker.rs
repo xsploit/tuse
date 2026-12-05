@@ -282,6 +282,10 @@ impl Broker {
             bail!("task {task_id} is not a running task claimed by the agent");
         }
         if name.starts_with("browser_") {
+            // without a tab the browser picks one itself, and the checks below would not see its site or labels
+            if ["browser_click", "browser_type", "browser_press", "browser_back"].contains(&name) && args["tab"].as_str().map_or(true, |t| t.trim().is_empty()) {
+                bail!("{name} needs the tab id (from browser_open or browser_tabs)");
+            }
             if let Some(tab) = args["tab"].as_str().map(String::from) {
                 let host = self.ctx.browser.host(&tab);
                 args["_host"] = json!(host);
@@ -294,9 +298,10 @@ impl Broker {
         let t = self.task_ctx(task_id, caller);
         let risk = if name == "connector" {
             match if self.is_account(&args) { self.accounts.risk(&args) } else { crate::connectors::risk(&args, &|k| self.setting(k)) } {
-                // an app's reading action can carry what the task already read (mail, files) to another company:
-                // once the task touched private data, even allowed reading actions ask
-                Ok(crate::policy::Risk::Read) if self.accounts.is_app(args["service"].as_str().unwrap_or("")) && self.carries_other_data(task_id, args["service"].as_str().unwrap_or("")) => crate::policy::Risk::Danger,
+                // an app's, a tool server's or a token connector's reading action can carry what the task already
+                // read (mail, files) to another company: once the task touched private data, even allowed reading actions ask
+                Ok(crate::policy::Risk::Read) if (!self.is_account(&args) || self.accounts.is_third_party(args["service"].as_str().unwrap_or("")))
+                    && self.carries_other_data(task_id, args["service"].as_str().unwrap_or("")) => crate::policy::Risk::Danger,
                 Ok(r) => r,
                 Err(e) => return Ok((args, t, Verdict { decision: Decision::Block, risk: crate::policy::Risk::Danger, reason: format!("{e:#}"), key: String::new() })),
             }
@@ -336,6 +341,15 @@ impl Broker {
             "denied" => format!("DENIED by the human. Do not do or ask for this action again. {}", row["feedback"].as_str().unwrap_or("")),
             _ => "No answer; nothing was approved.".into(),
         }}))
+    }
+
+    /// This task now holds the human's private data (`source`: where from, "*" when it could be anything).
+    pub fn taint(&self, task_id: &str, source: String) {
+        if task_id.is_empty() { return; }
+        self.policy.mark_taint(task_id);
+        self.taint_sources.lock().unwrap().entry(task_id.to_string()).or_default().insert(source);
+        // on the row too: children copy it, and it must survive a requeue or restart
+        self.store.exec("UPDATE tasks SET tainted=1 WHERE id=?", params![task_id]);
     }
 
     /// The single gate every tool call passes through.
@@ -418,7 +432,9 @@ impl Broker {
             Err(e) => { self.store.audit(task_id, &caller.name(), name, &args, "secret-denied", false, &e);
                         return Ok(json!({"text": format!("BLOCKED by Sentinel: {e}")})); }
         };
-        if offline { real["_net"] = json!(if private { "sealed" } else { "off" }); }
+        // sealed also shuts the doors (the session bus) through which a command could start something online:
+        // for a task holding private data, and whenever the owner asked to be asked before any website
+        if offline { real["_net"] = json!(if private || self.setting("web_default") == "always" { "sealed" } else { "off" }); }
         if name == "browser_type" && real["text"] != args["text"] { real["_secret"] = json!(true); }
         self.emit(json!({"event": "tool", "task_id": task_id, "tool": name, "args": args, "decision": decision, "risk": v.risk}));
         // the human may have cancelled the task while this waited for their approval
@@ -434,11 +450,8 @@ impl Broker {
         // the service may have acted although the call failed: a restart must not repeat it blindly
         let unknown = !ok && out.text.contains("UNKNOWN");
         if tools::sys::taints(name, &real) {
-            self.policy.mark_taint(task_id);
             let source = if name == "connector" { args["service"].as_str().unwrap_or("*").to_string() } else { "*".to_string() };
-            self.taint_sources.lock().unwrap().entry(task_id.to_string()).or_default().insert(source);
-            // on the row too: children copy it, and it must survive a requeue or restart
-            self.store.exec("UPDATE tasks SET tainted=1 WHERE id=?", params![task_id]);
+            self.taint(task_id, source);
         }
         let mut text = self.policy.sentinel.redact(&out.text);
         // through the one helper that defuses fence markers inside the text
@@ -1162,6 +1175,8 @@ Checked the page at 9."] { assert!(nothing(quiet), "{quiet:?}"); }
         let b = test_broker();
         b.accounts.test_add("acct_mail", json!({"kind": "gmail", "title": "Gmail", "status": "connected", "permissions": {}}));
         let t = lead(&b, "check").await;
+        // a click with no tab would land on whatever tab is first, unseen by the checks
+        assert!(b.judge(&Caller::Brain, &t, "browser_click", json!({"ref": 5})).is_err());
         let read = json!({"service": "acct_mail", "method": "list", "params": {}});
         let site = json!({"url": "https://example.com/"});
         assert_eq!(b.judge(&Caller::Brain, &t, "connector", read.clone()).unwrap().2.risk, crate::policy::Risk::Read);
@@ -1184,7 +1199,10 @@ Checked the page at 9."] { assert!(nothing(quiet), "{quiet:?}"); }
         let out = b.handle(&pi(), "data.export", json!({})).await.unwrap();
         assert!(out["memory"].to_string().contains("Jetta") && !out.to_string().contains("SECRET-PKCS8"), "{out}");
         assert!(b.handle(&Caller::Brain, "data.export", json!({})).await.is_err() && b.handle(&Caller::Brain, "memory.reset", json!({})).await.is_err());
-        assert_eq!(b.handle(&pi(), "memory.reset", json!({})).await.unwrap()["removed"], 1);
+        b.handle(&pi(), "item.add", json!({"kind": "person", "title": "Sam", "body": "Neighbor; has the ladder"})).await.unwrap();
+        let gone = b.handle(&pi(), "memory.reset", json!({})).await.unwrap();
+        assert_eq!((gone["removed"].as_i64(), gone["pages"].as_i64()), (Some(1), Some(1)), "facts and people pages both go: {gone}");
+        assert!(b.setting("memory_reset_at").parse::<f64>().unwrap() > 0.0, "old chats are not learned from again");
     }
 
     #[tokio::test] async fn an_allowed_reading_action_of_an_app_asks_once_the_task_touched_private_data() {

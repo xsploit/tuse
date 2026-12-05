@@ -13,8 +13,10 @@ use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
 
 pub struct Browser { pub port: u16, labels: Mutex<HashMap<String, HashMap<u64, String>>>, hosts: Mutex<HashMap<String, String>>, start: tokio::sync::Mutex<()>,
-    /// tabs the agent opened, oldest first
-    opened: Mutex<Vec<String>> }
+    /// tabs the agent opened, least recently used first
+    opened: Mutex<Vec<String>>,
+    /// one tab is opened at a time: helpers working at once would each see room for theirs
+    room: tokio::sync::Mutex<()> }
 
 /// Tabs kept open at most: each one costs a few hundred MB, and a 4 GB Pi runs out after about eight.
 const MAX_TABS: usize = 4;
@@ -79,7 +81,7 @@ impl Conn {
 const STEP_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 120 });
 
 impl Browser {
-    pub fn new(port: u16) -> Self { Browser { port, labels: Default::default(), hosts: Default::default(), start: Default::default(), opened: Default::default() } }
+    pub fn new(port: u16) -> Self { Browser { port, labels: Default::default(), hosts: Default::default(), start: Default::default(), opened: Default::default(), room: Default::default() } }
     fn base(&self) -> String { format!("http://127.0.0.1:{}", self.port) }
 
     async fn alive(&self, ctx: &Ctx) -> bool {
@@ -141,6 +143,11 @@ impl Browser {
             Some(t) => pages.into_iter().find(|p| p["id"] == t).context("no such tab")?,
             None => match pages.into_iter().next() { Some(p) => p, None => self.new_tab(ctx, "about:blank").await? },
         };
+        // a tab in use moves to the back of the line, so the one closed for room is an idle one
+        if let Some(id) = p["id"].as_str() {
+            let mut o = self.opened.lock().unwrap();
+            if let Some(i) = o.iter().position(|t| t == id) { let t = o.remove(i); o.push(t); }
+        }
         let url = p["webSocketDebuggerUrl"].as_str().context("tab has no debugger url (DevTools open?)")?;
         let (ws, _) = tokio_tungstenite::connect_async(url).await?;
         Ok((p["id"].as_str().unwrap_or("").to_string(), Conn { ws, id: 0 }))
@@ -153,8 +160,8 @@ impl Browser {
         if ids.len() < MAX_TABS { return; }
         let order = { let mut o = self.opened.lock().unwrap(); o.retain(|t| ids.contains(t)); o.clone() };
         for t in &tabs_to_close(&ids, &order) {
-            let _ = ctx.http.get(format!("{}/json/close/{t}", self.base())).send().await;
-            self.opened.lock().unwrap().retain(|o| o != t);
+            let closed = ctx.http.get(format!("{}/json/close/{t}", self.base())).send().await.map(|r| r.status().is_success()).unwrap_or(false);
+            if closed { self.opened.lock().unwrap().retain(|o| o != t); }
         }
     }
 
@@ -253,8 +260,10 @@ impl Browser {
                 let id = match tab {
                     Some(t) => { let (id, mut c) = self.connect(ctx, Some(t)).await?; c.call("Page.navigate", json!({"url": url})).await?; id }
                     None => {
+                        let _one_at_a_time = self.room.lock().await;
                         self.make_room(ctx).await;
                         let id = self.new_tab(ctx, url).await?["id"].as_str().unwrap_or("").to_string();
+                        if id.is_empty() { anyhow::bail!("the browser opened no tab"); }
                         self.opened.lock().unwrap().push(id.clone());
                         id
                     }
@@ -324,6 +333,8 @@ impl Browser {
             "browser_tabs" => {
                 self.ensure(ctx).await?;
                 if let Some(t) = a["close"].as_str() {
+                    // a tab id only: anything else would reach other DevTools endpoints through the path
+                    if t.is_empty() || t.len() > 128 || !t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') { anyhow::bail!("close takes a tab id from browser_tabs"); }
                     ctx.http.get(format!("{}/json/close/{t}", self.base())).send().await?;
                 }
                 let tabs: Vec<Value> = self.pages(ctx).await?.iter().map(|p| json!({"tab": p["id"], "title": p["title"], "url": p["url"]})).collect();

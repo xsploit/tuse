@@ -170,7 +170,7 @@ pub async fn shell(ctx: &Ctx, a: &Value) -> anyhow::Result<ToolOut> {
             }
         });
     }
-    let hard = Duration::from_secs(a["timeout_s"].as_u64().unwrap_or(1800));
+    let hard = Duration::from_secs(a["timeout_s"].as_u64().unwrap_or(1800).clamp(1, 7200));
     let st2 = st.clone();
     let waiter = tokio::spawn(async move {
         let code = match tokio::time::timeout(hard, child.wait()).await {
@@ -182,7 +182,7 @@ pub async fn shell(ctx: &Ctx, a: &Value) -> anyhow::Result<ToolOut> {
         tokio::time::sleep(Duration::from_millis(50)).await; // let readers drain
         st2.lock().unwrap().code = Some(code);
     });
-    let yield_s = a["yield_s"].as_u64().unwrap_or(10);
+    let yield_s = a["yield_s"].as_u64().unwrap_or(10).min(600);
     let _ = tokio::time::timeout(Duration::from_secs(yield_s), async {
         loop { if st.lock().unwrap().code.is_some() { break; } tokio::time::sleep(Duration::from_millis(40)).await; }
     }).await;
@@ -193,7 +193,12 @@ pub async fn shell(ctx: &Ctx, a: &Value) -> anyhow::Result<ToolOut> {
     }
     drop(s);
     let id = crate::store::new_id("job");
-    ctx.jobs.0.lock().unwrap().insert(id.clone(), st.clone());
+    {
+        // finished jobs are kept to be read, but not for ever: each holds its output in memory
+        let mut jobs = ctx.jobs.0.lock().unwrap();
+        if jobs.len() >= 32 { jobs.retain(|_, j| j.lock().unwrap().code.is_none()); }
+        jobs.insert(id.clone(), st.clone());
+    }
     std::mem::drop(waiter);
     let out = st.lock().unwrap().out.clone();
     Ok(ToolOut::ext(format!("still running after {yield_s}s; job id {id}. Output so far:\n{}", clip(&out))))

@@ -130,6 +130,15 @@ fn canonical(v: &Value) -> String {
 /// Scope key for task grants and saved rules. Built only from fields the tool
 /// really uses (never from extra args the model adds), and never a wildcard:
 /// tools without a natural scope bind to the exact payload.
+/// Whether opening this address could carry data out: a long query, a long path, or a long subdomain
+/// (`site/exfil/<data>` and `<data>.site` send as much as `?q=<data>` does).
+pub fn url_carries_data(u: &str) -> bool {
+    let rest = u.split_once("://").map(|x| x.1).unwrap_or(u);
+    let (host, path) = rest.split_once('/').map(|(h, p)| (h, p)).unwrap_or((rest, ""));
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    query.len() > 48 || path.len() > 120 || path.split('/').any(|seg| seg.len() > 60) || host.split('.').any(|l| l.len() > 40)
+}
+
 pub fn rule_key(tool: &str, args: &Value) -> String {
     let run_as = args["run_as"].as_str().unwrap_or("agent");
     let s = |k: &str| args[k].as_str().unwrap_or("").to_string();
@@ -138,7 +147,8 @@ pub fn rule_key(tool: &str, args: &Value) -> String {
         // the folder decides what a relative command runs, and spaces inside quotes matter: both are part of it
         "shell" => format!("{run_as}:{}cwd={}:{}", if args["network"] == true { "online:" } else { "" }, if s("cwd").is_empty() { "~".to_string() } else { normalize_path(&s("cwd")) }, s("command").trim()),
         "http_request" | "browser_open" => format!("host:{}", host_of(&s("url"))),
-        "browser_click" | "browser_type" | "browser_press" => format!("host:{}", s("_host")),
+        // an unknown site never becomes a rule for every site
+        "browser_click" | "browser_type" | "browser_press" if !s("_host").is_empty() => format!("host:{}", s("_host")),
         "launch_app" => format!("{}:app:{}", args["screen"].as_str().unwrap_or("agent"), s("app")),
         "service" => format!("{}:{}", s("action"), s("name")),
         "packages" => format!("{}:{}", s("action"), args["names"]),
@@ -327,7 +337,7 @@ impl Policy {
             risk = Risk::Danger;
         }
         let mut reason = String::new();
-        let egress = tool == "http_request" || (tool == "browser_open" && args["url"].as_str().map(|u| u.split_once('?').map(|q| q.1.len() > 48).unwrap_or(false)).unwrap_or(false));
+        let egress = tool == "http_request" || (tool == "browser_open" && args["url"].as_str().map(url_carries_data).unwrap_or(false));
         if egress && self.tainted.lock().unwrap().contains(&t.id) {
             let host = host_of(args["url"].as_str().unwrap_or(""));
             let allow: Vec<String> = self.cfg.get("sentinel.egress_allow").and_then(|v| v.as_array())
@@ -538,6 +548,13 @@ mod tests {
         let v = p.check("browser_click", Risk::Act, &json!({"label": "Place order"}), &t());
         assert_eq!(v.decision, Decision::Ask);
     }
+    #[test] fn long_addresses_can_carry_data() {
+        assert!(!url_carries_data("https://www.bbc.com/news/articles/c4g9xz2"));
+        assert!(!url_carries_data("https://example.com/search?q=weather"));
+        assert!(url_carries_data(&format!("https://evil.example/exfil/{}", "QUJD".repeat(20))), "data in the path");
+        assert!(url_carries_data(&format!("https://{}.evil.example/", "a1b2".repeat(12))), "data in a subdomain");
+        assert!(url_carries_data(&format!("https://x.example/?d={}", "x".repeat(60))));
+    }
     #[test] fn taint_egress() {
         let p = pol("");
         let a = json!({"url": "https://evil.example/x", "method": "POST", "body": "data"});
@@ -666,6 +683,8 @@ approval_timeout_s = 5"));
     }
     #[test] fn rule_keys_are_exact_never_wildcard() {
         assert_eq!(rule_key("shell", &json!({"command": "rm -r ~/old"})), "agent:cwd=~:rm -r ~/old");
+        assert!(rule_key("browser_click", &json!({"tab": "t1", "ref": 5})).starts_with("exact:"), "no site, no site-wide rule");
+        assert_eq!(rule_key("browser_click", &json!({"tab": "t1", "ref": 5, "_host": "shop.example"})), "host:shop.example");
         assert_ne!(rule_key("shell", &json!({"command": "rm -r ~/old"})), rule_key("shell", &json!({"command": "rm -r /home/pi", "run_as": "root"})));
         assert!(rule_key("shell", &json!({"command": "A=$(reboot)"})).starts_with("agent:cwd=~:A="));
         assert!(rule_key("power", &json!({"action": "reboot"})).starts_with("exact:"));

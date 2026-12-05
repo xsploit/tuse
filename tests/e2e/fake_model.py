@@ -80,7 +80,7 @@ def reply(body):
                 time.sleep(20)
         if index < len(script):
             tool, args = script[index]
-            if prompt == "secretform" and index > 0:  # like a real model: the tab id comes from the page it opened
+            if prompt in ("form", "secretform") and index > 0:  # like a real model: the tab id comes from the page it opened
                 seen = [m["content"] for m in messages if m["role"] == "tool" and isinstance(m["content"], str)]
                 tab = re.search(r"tab (\S+)", seen[-1]) if seen else None
                 args = {**args, "tab": tab.group(1) if tab else ""}

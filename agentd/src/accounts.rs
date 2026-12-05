@@ -277,9 +277,12 @@ impl Accounts {
         // tidying many messages is one action (and one approval), not one per message
         let mail = ["gmail", "outlook", "imap"].contains(&s(&self.get(s(args, "service"))?, "kind"));
         if mail && ["mark", "archive", "trash"].contains(&s(args, "method")) && args["params"]["ids"].is_array() {
+            let given = args["params"]["ids"].as_array().cloned().unwrap_or_default();
+            if given.len() > 100 { bail!("ids takes 1 to 50 message ids"); }
             let mut ids: Vec<Value> = vec![];
-            for id in args["params"]["ids"].as_array().cloned().unwrap_or_default() {
-                let Some(t) = id.as_str().map(str::trim).filter(|t| !t.is_empty() && t.len() <= 300) else { bail!("each id is a message id (text)"); };
+            for id in given {
+                // the same limit as one id (Outlook's ids are long)
+                let Some(t) = id.as_str().map(str::trim).filter(|t| !t.is_empty() && t.len() <= 512) else { bail!("each id is a message id (text)"); };
                 if !ids.iter().any(|i| i == t) { ids.push(json!(t)); }
             }
             if ids.is_empty() || ids.len() > 50 { bail!("ids takes 1 to 50 message ids"); }
@@ -341,8 +344,9 @@ impl Accounts {
             let route = self.route(a)?;
             // the action must still be exactly what the human saw, at the version they saw
             let version = self.get(id)?["tools"].as_array().into_iter().flatten().find(|t| t["name"] == json!(name)).map(|t| s(t, "version").to_string()).unwrap_or_default();
+            if !crate::composio::pinned_version(&version) { bail!("this action has no version on record; nothing was done. Review the app's tools in Settings > Accounts"); }
             let live = crate::composio::tool(&self.http, &route, s(a, "toolkit"), name, &version).await?;
-            if live["name"] != json!(name) { bail!("Composio answered with a different action; nothing was done"); }
+            if live["name"] != json!(name) || s(&live, "version") != version { bail!("Composio answered with a different action or version; nothing was done"); }
             self.note_change(id, &live)?;
             let (_, m) = self.method(&json!({"service": id, "method": name}))?;
             if m["changed"] == true { bail!("the app changed this action; nothing was done. The human must review it in Settings > Accounts"); }
@@ -644,6 +648,8 @@ impl Accounts {
         })
     }
     /// Whether a service is an app connected through Composio (its reading actions can carry data to another company).
+    /// Another company's service (a Composio app or a remote MCP server), not the human's own mail or calendar.
+    pub fn is_third_party(&self, id: &str) -> bool { self.all.lock().unwrap().get(id).map(|a| a["kind"] == "composio_app" || a["kind"] == "mcp").unwrap_or(false) }
     pub fn is_app(&self, id: &str) -> bool { self.all.lock().unwrap().get(id).map(|a| a["kind"] == "composio_app").unwrap_or(false) }
     /// An app's display name from Composio (its slug when Composio does not say).
     async fn app_name(&self, toolkit: &str) -> String {

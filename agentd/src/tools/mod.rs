@@ -101,11 +101,11 @@ pub fn specs() -> Vec<Spec> {
         Spec { name: "browser_type", ns: "browser", risk: Act, taints: false, desc: "Type into an element by ref. Use {{secret:NAME}} for saved logins. submit=true presses Enter.",
             schema: obj(json!({"tab": s("tab id"), "ref": i("element ref"), "text": s("text"), "submit": b("press Enter after")}), &["tab", "ref", "text"]) },
         Spec { name: "browser_press", ns: "browser", risk: Act, taints: false, desc: "Press a key in the page (Enter, Tab, Escape, ArrowDown, PageDown...).",
-            schema: obj(json!({"tab": s("tab id"), "key": s("key")}), &["key"]) },
+            schema: obj(json!({"tab": s("tab id"), "key": s("key")}), &["tab", "key"]) },
         Spec { name: "browser_screenshot", ns: "browser", risk: Read, taints: false, desc: "Screenshot the page.", schema: obj(json!({"tab": s("tab id")}), &[]) },
         Spec { name: "browser_tabs", ns: "browser", risk: Read, taints: false, desc: "List tabs, or close one.",
             schema: obj(json!({"close": s("tab id to close")}), &[]) },
-        Spec { name: "browser_back", ns: "browser", risk: Read, taints: false, desc: "Go back in the tab's history.", schema: obj(json!({"tab": s("tab id")}), &[]) },
+        Spec { name: "browser_back", ns: "browser", risk: Read, taints: false, desc: "Go back in the tab's history.", schema: obj(json!({"tab": s("tab id")}), &["tab"]) },
         // ---- admin
         Spec { name: "processes", ns: "admin", risk: Read, taints: false, desc: "List processes (top by CPU), optional filter.", schema: obj(json!({"filter": s("name filter")}), &[]) },
         Spec { name: "kill_process", ns: "admin", risk: Act, taints: false, desc: "Signal a process.", schema: obj(json!({"pid": i("pid"), "signal": s("TERM/KILL")}), &["pid"]) },
