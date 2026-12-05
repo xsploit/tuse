@@ -61,7 +61,7 @@ pub async fn chat(http: &reqwest::Client, t: &Target, messages: &[Value], tools:
 }
 
 async fn openai(http: &reqwest::Client, t: &Target, messages: &[Value], tools: &[Value], effort: Option<&str>) -> anyhow::Result<Value> {
-    let msgs: Vec<Value> = messages.iter().map(|m| { let mut m = m.clone(); if let Some(o) = m.as_object_mut() { o.remove("_anthropic"); } m }).collect();
+    let msgs: Vec<Value> = messages.iter().map(|m| { let mut m = m.clone(); if let Some(o) = m.as_object_mut() { o.remove("_anthropic"); o.remove("_anthropic_for"); } m }).collect();
     let mut body = json!({"model": t.model, "messages": msgs});
     if !tools.is_empty() { body["tools"] = json!(tools); body["tool_choice"] = json!("auto"); }
     if let Some(e) = effort { if t.provider != "local" { body["reasoning_effort"] = json!(e); } }
@@ -82,7 +82,25 @@ async fn openai(http: &reqwest::Client, t: &Target, messages: &[Value], tools: &
 /// "anthropic/claude-opus-5.5" (gateway slug) -> "claude-opus-5-5" (direct API id).
 pub fn anthropic_id(m: &str) -> String { m.trim_start_matches("anthropic/").replace('.', "-") }
 
-fn to_anthropic(messages: &[Value]) -> (Vec<String>, Vec<Value>) {
+/// What a thinking block is bound to: Anthropic refuses a replayed thinking block when the model
+/// or the tools list differs from the call that made it (a helper hand-off narrows the tools).
+fn thinking_binding(model: &str, tools: &[Value]) -> String {
+    use sha2::{Digest, Sha256};
+    crate::remote_mcp::hex(&Sha256::digest(format!("{model}\n{}", Value::from(tools.to_vec())).as_bytes()))
+}
+
+/// Raw assistant blocks to replay: thinking made under another model or tools list is left out
+/// (the text and tool calls stay), instead of the whole call failing.
+fn replay_blocks(m: &Value, binding: Option<&str>) -> Vec<Value> {
+    let raw = m["_anthropic"].as_array().cloned().unwrap_or_default();
+    let same = match binding { None => true, Some(b) => m["_anthropic_for"].as_str() == Some(b) };
+    if same { return raw; }
+    raw.into_iter().filter(|b| !["thinking", "redacted_thinking"].contains(&b["type"].as_str().unwrap_or(""))).collect()
+}
+
+fn to_anthropic(messages: &[Value]) -> (Vec<String>, Vec<Value>) { to_anthropic_for(messages, None) }
+
+fn to_anthropic_for(messages: &[Value], binding: Option<&str>) -> (Vec<String>, Vec<Value>) {
     let mut system: Vec<String> = vec![];
     let mut out: Vec<Value> = vec![];
     let push = |out: &mut Vec<Value>, role: &str, blocks: Vec<Value>| {
@@ -96,7 +114,7 @@ fn to_anthropic(messages: &[Value]) -> (Vec<String>, Vec<Value>) {
             // each system message stays its own block: the first is the part that does not change between calls
             "system" => system.push(m["content"].as_str().unwrap_or("").to_string()),
             "assistant" => {
-                if let Some(raw) = m.get("_anthropic") { push(&mut out, "assistant", raw.as_array().cloned().unwrap_or_default()); continue; }
+                if m.get("_anthropic").is_some() { push(&mut out, "assistant", replay_blocks(m, binding)); continue; }
                 let mut b = vec![];
                 if let Some(t) = m["content"].as_str() { if !t.is_empty() { b.push(json!({"type": "text", "text": t})); } }
                 for tc in m["tool_calls"].as_array().cloned().unwrap_or_default() {
@@ -128,8 +146,9 @@ fn to_anthropic(messages: &[Value]) -> (Vec<String>, Vec<Value>) {
 }
 
 async fn anthropic(http: &reqwest::Client, t: &Target, messages: &[Value], tools: &[Value], effort: Option<&str>) -> anyhow::Result<Value> {
-    let (system, msgs) = to_anthropic(messages);
     let model = anthropic_id(&t.model);
+    let binding = thinking_binding(&model, tools);
+    let (system, msgs) = to_anthropic_for(messages, Some(&binding));
     let atools: Vec<Value> = tools.iter().map(|x| json!({"name": x["function"]["name"], "description": x["function"]["description"],
         "input_schema": x["function"]["parameters"]})).collect();
     let mut body = json!({"model": model, "max_tokens": 16000, "messages": msgs, "thinking": {"type": "adaptive"}});
@@ -155,7 +174,7 @@ async fn anthropic(http: &reqwest::Client, t: &Target, messages: &[Value], tools
     let text: Vec<String> = content.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str().map(String::from)).collect();
     let calls: Vec<Value> = content.iter().filter(|b| b["type"] == "tool_use").map(|b| json!({"id": b["id"], "type": "function",
         "function": {"name": b["name"], "arguments": b["input"].to_string()}})).collect();
-    let mut msg = json!({"role": "assistant", "content": text.join("\n"), "_anthropic": content});
+    let mut msg = json!({"role": "assistant", "content": text.join("\n"), "_anthropic": content, "_anthropic_for": binding});
     if !calls.is_empty() { msg["tool_calls"] = json!(calls); }
     let mut usage = v["usage"].clone();
     if let Some(cost) = anthropic_cost(&model, &usage) { usage["cost"] = json!(cost); }
@@ -292,6 +311,21 @@ mod tests {
         assert_eq!(a[1]["content"][0]["input"]["p"], 1);
         assert_eq!(a[2]["content"][0]["type"], "tool_result");
         assert_eq!(a[2]["content"][2]["source"]["media_type"], "image/jpeg");
+    }
+    #[test] fn thinking_is_replayed_only_to_the_tools_it_was_made_with() {
+        // the 11 AM watcher: its helper hand-off narrowed the tools, and Claude refused the old thinking block
+        let all = vec![json!({"function": {"name": "web_search"}}), json!({"function": {"name": "spawn_agent"}})];
+        let narrowed = vec![json!({"function": {"name": "spawn_agent"}})];
+        let made = thinking_binding("claude-haiku-5-5", &all);
+        let m = vec![json!({"role": "user", "content": "check"}),
+            json!({"role": "assistant", "content": "", "_anthropic_for": made, "_anthropic": [
+                {"type": "thinking", "thinking": "...", "signature": "sig"},
+                {"type": "tool_use", "id": "t1", "name": "web_search", "input": {}}]}),
+            json!({"role": "tool", "tool_call_id": "t1", "content": "out"})];
+        let kinds = |b: &str| { let (_, a) = to_anthropic_for(&m, Some(b)); a[1]["content"].as_array().unwrap().iter().map(|x| x["type"].as_str().unwrap().to_string()).collect::<Vec<_>>() };
+        assert_eq!(kinds(&made), ["thinking", "tool_use"], "same tools: replayed as it was");
+        assert_eq!(kinds(&thinking_binding("claude-haiku-5-5", &narrowed)), ["tool_use"], "other tools: the thinking is left out");
+        assert_eq!(kinds(&thinking_binding("claude-sonnet-5-5", &all)), ["tool_use"], "another model: the thinking is left out");
     }
     #[test] fn claude_calls_are_cached_and_priced() {
         // the fixed part gets the cache mark, the per-task part comes after it
