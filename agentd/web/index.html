@@ -229,7 +229,7 @@ main.chat #tools{position:relative} main.chat .who{position:absolute;left:50%;to
 @media(max-width:720px){header{padding:16px 14px 4px} nav .icon-button svg{width:21px;height:21px} #composer{padding-bottom:8px} .big{width:112px;height:112px}}
 a.button{display:inline-block;padding:8px 14px;border-radius:999px;background:#0074e8;color:#fff;text-decoration:none}
 .perm{overflow-wrap:anywhere}
-.to-end{position:absolute;left:50%;top:-50px;transform:translateX(-50%);width:40px;height:40px;padding:0;border-radius:50%;display:grid;place-items:center;background:var(--surface);color:var(--text);border:1px solid var(--line);box-shadow:0 2px 10px rgba(0,0,0,.25);z-index:5}
+.to-end{position:absolute;left:50%;top:-50px;transform:translateX(-50%);width:40px;height:40px;padding:0;border-radius:50%;display:grid;place-items:center;background:var(--surface);color:var(--text);border:1px solid var(--line);box-shadow:0 2px 10px rgba(0,0,0,.25);z-index:1}
 .to-end[hidden]{display:none}
 </style>
 </head>
@@ -734,6 +734,7 @@ function refreshPage() {
   const content = el('div', 'content');
   content.id = 'content';
   $('content').replaceWith(content);
+  growth.observe(content);
   return ({Search: drawSearch, Feed: drawFeed, Ideas: drawIdeas, Goals: drawGoals,
     Library: drawLibrary, Settings: drawSettings})[state.page](content);
 }
@@ -777,16 +778,26 @@ async function loadChat() {
   // a message still on its way stays at the bottom, as sent, until the Pi lists it
   const sending = state.sending;
   if (sending && sending.chat === chat && !turnIds.has(sending.id)) target.append(sendingTurn(sending));
-  if (nearEnd || sending) toEnd();
+  // Send already jumped to the bottom; after that the reader decides (scrolling up to read stays put)
+  if (nearEnd) toEnd();
   drawWho();
   drawComposer();
 }
+// photos, link cards and long answers grow after they are drawn: stay on the newest one
+// (each page draws a new #content, so every one is watched as it appears)
+const growth = new ResizeObserver(() => {
+  if (state.page === 'Chat' && state.stuck) $('page').scrollTop = $('page').scrollHeight;
+  drawToEnd();
+});
 /** Scrolls the chat to its newest message and keeps it there while things below load. */
 function toEnd(smooth = false) {
   const page = $('page');
   state.stuck = true;
   // while it glides down, the scroll events on the way must not let go of the bottom
   state.gliding = smooth;
+  clearTimeout(state.glideTimer);
+  // in case the browser never says the glide ended
+  if (smooth) state.glideTimer = setTimeout(() => { state.gliding = false; }, 1000);
   if (smooth) page.scrollTo({top:page.scrollHeight, behavior:'smooth'}); else page.scrollTop = page.scrollHeight;
   drawToEnd();
 }
@@ -1009,7 +1020,9 @@ function attachMenu(bubble, item) {
     opened = false;
     // lifting the finger may send one click (iPhone does, Android often not): that click must not close
     // the menu that just opened, but a real tap on the menu still works
-    const swallow = e => { if (!e.target.closest('.msg-menu')) { e.stopPropagation(); e.preventDefault(); } };
+    // (the menu's own outside-click listener was added first, so it also waits out this short grace)
+    state.menuGraceUntil = Date.now() + 350;
+    const swallow = e => { if (!e.target.closest('.msg-menu')) { e.stopImmediatePropagation(); e.preventDefault(); } };
     document.addEventListener('click', swallow, {capture:true, once:true});
     setTimeout(() => document.removeEventListener('click', swallow, true), 350);
   }, {passive:true});
@@ -1027,7 +1040,7 @@ function messageMenu(anchor, item, mode = 'both') {
   const menu = el('div', 'msg-menu');
   menu.setAttribute('role', 'menu');
   const close = () => { menu.remove(); document.removeEventListener('click', outside, true); };
-  const outside = event => { if (!menu.contains(event.target)) close(); };
+  const outside = event => { if (!menu.contains(event.target) && Date.now() >= (state.menuGraceUntil || 0)) close(); };
   const current = reactionEmoji(item.task.reaction);
   if (item.reactable && mode !== 'menu') {
     const tray = el('div', 'react-tray');
@@ -1224,6 +1237,35 @@ function fileData(file) {
   while (fileCache.size > 12) fileCache.delete(fileCache.keys().next().value);
   return value;
 }
+// photos on screen: one blob address per file, the newest 60 kept. Short addresses keep redraws cheap, and a photo
+// is fetched only once its card is really on the page (a redraw that reuses the old card never fetches it again).
+const imageUrls = new Map(), imageReady = new Map(), imageFailed = new Set();
+function imageUrl(file) {
+  let value = imageUrls.get(file.id);
+  if (value) { imageUrls.delete(file.id); imageUrls.set(file.id, value); return value; }
+  value = rpc('file.get', {id:file.id}).then(got => {
+    const text = atob(got.data), bytes = new Uint8Array(text.length);
+    for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
+    const url = URL.createObjectURL(new Blob([bytes], {type:file.mime || got.mime || 'application/octet-stream'}));
+    imageReady.set(file.id, url);
+    return url;
+  }).catch(error => { imageUrls.delete(file.id); imageFailed.add(file.id); throw error; });
+  imageUrls.set(file.id, value);
+  while (imageUrls.size > 60) {
+    const old = imageUrls.keys().next().value;
+    imageUrls.delete(old);
+    if (imageReady.has(old)) { URL.revokeObjectURL(imageReady.get(old)); imageReady.delete(old); }
+  }
+  return value;
+}
+/** Loads the photo once the card is on the page; a card thrown away unshown never fetches. */
+function showImage(img, file, box, tries = 0) {
+  if (!img.isConnected) {
+    if (tries < 30) requestAnimationFrame(() => showImage(img, file, box, tries + 1));
+    return;
+  }
+  imageUrl(file).then(url => { img.src = url; }).catch(() => box.classList.remove('file-image'));
+}
 async function saveFile(file) {
   const value = await fileData(file);
   const bytes = Uint8Array.from(atob(value.data), character => character.charCodeAt(0));
@@ -1235,10 +1277,9 @@ async function saveFile(file) {
 }
 /** An image full screen, with a way to keep it. */
 async function viewImage(file) {
-  const value = await fileData(file);
   const img = el('img', 'image-view');
   img.alt = file.name;
-  img.src = 'data:' + file.mime + ';base64,' + value.data;
+  img.src = await imageUrl(file);
   dialog(file.name, img, row(button('Save', () => saveFile(file), 'primary')));
 }
 /** A file as a card. Tap opens an image or saves anything else; `remove` adds a × (files waiting to be sent). */
@@ -1248,7 +1289,7 @@ function fileCard(file, remove) {
   open.type = 'button';
   open.setAttribute('aria-label', 'Download ' + file.name);
   const [label, color] = fileKind(file);
-  const image = /^image\/(png|jpeg|gif|webp|avif)$/.test(String(file.mime || '')) && !(Number(file.size) > 8 << 20);
+  const image = /^image\/(png|jpeg|gif|webp|avif)$/.test(String(file.mime || '')) && !(Number(file.size) > 8 << 20) && !imageFailed.has(file.id);
   open.onclick = () => (image ? viewImage(file) : saveFile(file)).catch(error => notice(box, error));
   if (image) open.setAttribute('aria-label', 'View ' + file.name);
   if (image) {
@@ -1256,7 +1297,7 @@ function fileCard(file, remove) {
     const img = el('img');
     img.alt = file.name;
     open.append(img);
-    fileData(file).then(value => { img.src = 'data:' + file.mime + ';base64,' + value.data; }).catch(() => box.classList.remove('file-image'));
+    if (imageReady.has(file.id)) img.src = imageReady.get(file.id); else showImage(img, file, box);
   }
   const badge = el('span', 'file-badge', label);
   badge.style.background = color;
@@ -1289,10 +1330,15 @@ function drawWho() {
   who.setAttribute('aria-label', profileName() + (state.chatWorking ? ', working' : '') + '. Open profile');
 }
 function drawComposer() {
-  $('attachments').replaceChildren(...state.attachments.map(file => fileCard(file, () => {
-    state.attachments = state.attachments.filter(entry => entry !== file);
-    drawComposer();
-  })));
+  // rebuilt only when the files change, not on every key press (the × would move under your finger)
+  const files = state.attachments.map(file => file.id).join(',');
+  if ($('attachments').dataset.files !== files) {
+    $('attachments').dataset.files = files;
+    $('attachments').replaceChildren(...state.attachments.map(file => fileCard(file, () => {
+      state.attachments = state.attachments.filter(entry => entry !== file);
+      drawComposer();
+    })));
+  }
   const sending = Boolean($('message').value.trim() || state.attachments.length);
   $('send').replaceChildren(glyph(sending ? 'Send' : 'Mic'));
   $('send').classList.toggle('ready', sending);
@@ -1382,12 +1428,18 @@ async function submit(prompt, attachments, draft) {
   try {
     const task = await rpc('task.submit', {prompt, chat, attachments:attachments.map(file => file.id)});
     sending.id = task?.id || task;
+    // sent: those files leave the composer, also when you switched to another chat meanwhile
     if (draft && chat === state.chat) state.attachments = state.attachments.filter(file => !attachments.includes(file));
+    else if (draft && state.drafts.get(chat)) state.drafts.get(chat).attachments = state.drafts.get(chat).attachments.filter(file => !attachments.includes(file));
     if (state.page === 'Chat' && state.chat === chat) await loadChat();
     return task;
   } catch (error) {
     // not sent: give the words back
     if (draft && chat === state.chat && !$('message').value) $('message').value = draft.text;
+    else if (draft && chat !== state.chat) {
+      const saved = state.drafts.get(chat) || {text:'', attachments:[]};
+      if (!saved.text) state.drafts.set(chat, {...saved, text:draft.text});
+    }
     throw error;
   } finally {
     if (state.sending === sending) state.sending = null;
@@ -2575,6 +2627,8 @@ function drawSettings(target) {
           text.wrapper, button('Save to memory', async () => {
             const words = text.input.value.trim();
             if (!words) throw new Error('Paste something first.');
+            // a message still sending would make this one do nothing: say so instead of losing the paste
+            if (state.busy || state.uploads) throw new Error('A message is still sending. Try again in a moment.');
             switchChat('main');
             await submit('Here is what I want you to know about me. Save each lasting fact or preference to your memory (one entry each, skip anything temporary), then tell me in two short lines what you saved.\n\n' + words.slice(0, 40000), []);
           }, 'primary')),
@@ -3284,13 +3338,9 @@ function bind() {
   }, {passive:true});
   $('page').addEventListener('scrollend', () => { state.gliding = false; });
   // a finger or wheel on the chat always takes over from the glide
-  for (const kind of ['touchstart', 'wheel']) $('page').addEventListener(kind, () => { state.gliding = false; }, {passive:true});
+  for (const kind of ['touchstart', 'wheel', 'pointerdown', 'keydown']) $('page').addEventListener(kind, () => { state.gliding = false; }, {passive:true});
   $('to-end').onclick = () => toEnd(true);
-  // photos, link cards and long answers grow after they are drawn: stay on the newest one
-  new ResizeObserver(() => {
-    if (state.page === 'Chat' && state.stuck) $('page').scrollTop = $('page').scrollHeight;
-    drawToEnd();
-  }).observe($('content'));
+  growth.observe($('content'));
   // the + opens a small menu: camera, photos, videos or any file
   $('attach').onclick = event => {
     event.stopPropagation();

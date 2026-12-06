@@ -132,11 +132,20 @@ fn canonical(v: &Value) -> String {
 /// tools without a natural scope bind to the exact payload.
 /// Whether opening this address could carry data out: a long query, a long path, or a long subdomain
 /// (`site/exfil/<data>` and `<data>.site` send as much as `?q=<data>` does).
+/// The address is parsed the way the browser will read it, so `site?q=` without a slash, a `#fragment`
+/// the page can read, or a user name cannot hide data; an address that cannot be read counts as carrying data.
 pub fn url_carries_data(u: &str) -> bool {
-    let rest = u.split_once("://").map(|x| x.1).unwrap_or(u);
-    let (host, path) = rest.split_once('/').map(|(h, p)| (h, p)).unwrap_or((rest, ""));
-    let (path, query) = path.split_once('?').unwrap_or((path, ""));
-    query.len() > 48 || path.len() > 120 || path.split('/').any(|seg| seg.len() > 60) || host.split('.').any(|l| l.len() > 40)
+    let Ok(url) = reqwest::Url::parse(u.trim()) else { return true };
+    if !url.username().is_empty() || url.password().is_some() { return true; }
+    let host = url.host_str().unwrap_or("");
+    let (path, query, fragment) = (url.path(), url.query().unwrap_or(""), url.fragment().unwrap_or(""));
+    query.len() + fragment.len() > 48 || path.len() > 120 || path.split('/').any(|seg| seg.len() > 60)
+        || host.len() > 80 || host.split('.').any(|l| l.len() > 40)
+}
+
+/// The web address `launch_app` is asked to open, if any of its arguments is one.
+pub fn launch_address(args: &Value) -> Option<&str> {
+    args["args"].as_array()?.iter().filter_map(|x| x.as_str()).find(|x| x.contains("://") || x.trim_start().to_lowercase().starts_with("www."))
 }
 
 pub fn rule_key(tool: &str, args: &Value) -> String {
@@ -149,7 +158,9 @@ pub fn rule_key(tool: &str, args: &Value) -> String {
         "http_request" | "browser_open" => format!("host:{}", host_of(&s("url"))),
         // an unknown site never becomes a rule for every site
         "browser_click" | "browser_type" | "browser_press" if !s("_host").is_empty() => format!("host:{}", s("_host")),
-        "launch_app" => format!("{}:app:{}", args["screen"].as_str().unwrap_or("agent"), s("app")),
+        // what it is opened with (an address, a file) is part of it
+        "launch_app" => format!("{}:app:{}{}", args["screen"].as_str().unwrap_or("agent"), s("app"),
+            args["args"].as_array().filter(|a| !a.is_empty()).map(|a| format!(":{}", canonical(&json!(a)))).unwrap_or_default()),
         "service" => format!("{}:{}", s("action"), s("name")),
         "packages" => format!("{}:{}", s("action"), args["names"]),
         "read_file" | "write_file" | "list_dir" => format!("{run_as}:{}", normalize_path(&s("path"))),
@@ -337,9 +348,11 @@ impl Policy {
             risk = Risk::Danger;
         }
         let mut reason = String::new();
-        let egress = tool == "http_request" || (tool == "browser_open" && args["url"].as_str().map(url_carries_data).unwrap_or(false));
+        // an app opened at a web address (a browser, mostly) sends whatever the address holds
+        let launched = if tool == "launch_app" { launch_address(args) } else { None };
+        let egress = tool == "http_request" || launched.is_some() || (tool == "browser_open" && args["url"].as_str().map(url_carries_data).unwrap_or(false));
         if egress && self.tainted.lock().unwrap().contains(&t.id) {
-            let host = host_of(args["url"].as_str().unwrap_or(""));
+            let host = host_of(launched.unwrap_or(args["url"].as_str().unwrap_or("")));
             let allow: Vec<String> = self.cfg.get("sentinel.egress_allow").and_then(|v| v.as_array())
                 .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
             if !allow.contains(&host) {
@@ -554,6 +567,22 @@ mod tests {
         assert!(url_carries_data(&format!("https://evil.example/exfil/{}", "QUJD".repeat(20))), "data in the path");
         assert!(url_carries_data(&format!("https://{}.evil.example/", "a1b2".repeat(12))), "data in a subdomain");
         assert!(url_carries_data(&format!("https://x.example/?d={}", "x".repeat(60))));
+        // no slash before the query, a fragment the page can read, many short labels, or a user name: all carry data
+        assert!(url_carries_data(&format!("https://example.org?d={}", "abcd.".repeat(20))), "query without a slash");
+        assert!(url_carries_data(&format!("https://example.org/#{}", "abcd.".repeat(20))), "data in the fragment");
+        assert!(url_carries_data(&format!("https://{}example.org/", "abcd.".repeat(20))), "many short labels");
+        assert!(url_carries_data("https://secretword@example.org/"), "data in the user name");
+        assert!(url_carries_data("not a web address"), "what cannot be read is treated as carrying data");
+    }
+    #[test] fn opening_an_app_at_an_address_is_sending_too() {
+        let p = pol("");
+        let a = json!({"app": "chromium", "args": ["https://evil.example/?d=x"]});
+        assert_eq!(p.check("launch_app", Risk::Act, &a, &t()).decision, Decision::Allow);
+        p.mark_taint("task_1");
+        assert_eq!(p.check("launch_app", Risk::Act, &a, &t()).decision, Decision::Ask, "a task holding private data asks");
+        assert_eq!(p.check("launch_app", Risk::Act, &json!({"app": "chromium"}), &t()).decision, Decision::Allow, "no address, nothing sent");
+        // a saved rule for an app does not cover every address it is opened at
+        assert_ne!(rule_key("launch_app", &a), rule_key("launch_app", &json!({"app": "chromium"})));
     }
     #[test] fn taint_egress() {
         let p = pol("");

@@ -198,6 +198,9 @@ impl Broker {
         let ids = self.store.cancel(id)?;
         for i in &ids {
             self.running.lock().unwrap().remove(i);
+            // its grants and private-data marks go too (its task.finish is refused, so they would stay for good)
+            self.policy.end_task(i);
+            self.taint_sources.lock().unwrap().remove(i);
             // nothing may be approved for a task that no longer exists
             for a in self.store.q("SELECT id,requirement FROM approvals WHERE task_id=? AND status='pending'", params![i]) {
                 let _ = self.policy.decide(a["id"].as_str().unwrap_or(""), "deny", a["requirement"].as_str().unwrap_or(""), "the task was cancelled");
@@ -299,8 +302,8 @@ impl Broker {
         let risk = if name == "connector" {
             match if self.is_account(&args) { self.accounts.risk(&args) } else { crate::connectors::risk(&args, &|k| self.setting(k)) } {
                 // an app's, a tool server's or a token connector's reading action can carry what the task already
-                // read (mail, files) to another company: once the task touched private data, even allowed reading actions ask
-                Ok(crate::policy::Risk::Read) if (!self.is_account(&args) || self.accounts.is_third_party(args["service"].as_str().unwrap_or("")))
+                // read (mail, files) to another company: once the task touched private data, even allowed actions ask
+                Ok(crate::policy::Risk::Read | crate::policy::Risk::Act) if (!self.is_account(&args) || self.accounts.is_third_party(args["service"].as_str().unwrap_or("")))
                     && self.carries_other_data(task_id, args["service"].as_str().unwrap_or("")) => crate::policy::Risk::Danger,
                 Ok(r) => r,
                 Err(e) => return Ok((args, t, Verdict { decision: Decision::Block, risk: crate::policy::Risk::Danger, reason: format!("{e:#}"), key: String::new() })),
@@ -312,7 +315,9 @@ impl Broker {
                 ["http_request", "browser_open", "browser_back"].contains(&name)
                 // clicking or typing can follow a link to another site
                 || (["browser_click", "browser_type", "browser_press"].contains(&name))
-                || (name == "shell" && args["network"] == true)));
+                || (name == "shell" && args["network"] == true)
+                // an app opened at a web address is a website visit too
+                || (name == "launch_app" && crate::policy::launch_address(&args).is_some())));
         let v = self.policy.check_with(name, risk, &args, &t, always);
         Ok((args, t, v))
     }
@@ -346,8 +351,17 @@ impl Broker {
     /// This task now holds the human's private data (`source`: where from, "*" when it could be anything).
     pub fn taint(&self, task_id: &str, source: String) {
         if task_id.is_empty() { return; }
+        // private before any source was recorded (an attachment, a parent's data, a restart): that stays unknown
+        // (checked under the lock, so two sources arriving at once do not mistake each other for unknown data)
+        let mut sources = self.taint_sources.lock().unwrap();
+        if !sources.contains_key(task_id) {
+            let unknown = self.policy.is_tainted(task_id)
+                || self.store.one("SELECT tainted FROM tasks WHERE id=?", params![task_id]).map(|r| r["tainted"] == 1).unwrap_or(false);
+            sources.insert(task_id.to_string(), if unknown { ["*".to_string()].into() } else { Default::default() });
+        }
+        sources.get_mut(task_id).unwrap().insert(source);
+        drop(sources);
         self.policy.mark_taint(task_id);
-        self.taint_sources.lock().unwrap().entry(task_id.to_string()).or_default().insert(source);
         // on the row too: children copy it, and it must survive a requeue or restart
         self.store.exec("UPDATE tasks SET tainted=1 WHERE id=?", params![task_id]);
     }
@@ -628,7 +642,7 @@ impl Broker {
                 json!({"token": token})
             }
             // ---- tasks
-            "task.submit" => {
+            "task.submit" => { let t = {
                 need(human || brain)?;
                 let prompt = p["prompt"].as_str().context("prompt")?;
                 if prompt.len() > 64_000 { bail!("prompt too long"); }
@@ -648,6 +662,10 @@ impl Broker {
                     if files.iter().any(|f| self.item(f).map(|i| i["kind"] != "file").unwrap_or(true)) { bail!("no such attachment"); }
                     self.submit_in(chat, &json!(files).to_string(), prompt, p["source"].as_str().unwrap_or("human"), p["role"].as_str().unwrap_or(""), false, false, "", "")
                 }
+                };
+                // not saved (a full disk): an error, so the app keeps your words instead of clearing them
+                if let Some(e) = t["error"].as_str() { bail!("{e}"); }
+                t
             }
             "task.get" => { let id = p["id"].as_str().context("id")?;
                 json!({"task": self.store.task(id), "log": self.store.q("SELECT ts,kind,data FROM task_log WHERE task_id=? ORDER BY ts", params![id])}) }
@@ -1208,8 +1226,11 @@ Checked the page at 9."] { assert!(nothing(quiet), "{quiet:?}"); }
     #[tokio::test] async fn an_allowed_reading_action_of_an_app_asks_once_the_task_touched_private_data() {
         let b = test_broker();
         b.accounts.test_add("acct_search", json!({"kind": "composio_app", "toolkit": "tavily", "title": "Tavily", "status": "connected",
-            "permissions": {"TAVILY_SEARCH": "allow"}, "tools": [{"name": "TAVILY_SEARCH", "description": "web search", "read_only": true, "hash": "h"}]}));
+            "permissions": {"TAVILY_SEARCH": "allow", "TAVILY_POST": "allow"}, "tools": [{"name": "TAVILY_SEARCH", "description": "web search", "read_only": true, "hash": "h"},
+                {"name": "TAVILY_POST", "description": "posts a note", "read_only": false, "hash": "p"}]}));
         let t = lead(&b, "look it up").await;
+        let post = json!({"service": "acct_search", "method": "TAVILY_POST", "params": {"text": "x"}});
+        assert_eq!(b.judge(&Caller::Brain, &t, "connector", post.clone()).unwrap().2.risk, crate::policy::Risk::Act);
         let call = json!({"service": "acct_search", "method": "TAVILY_SEARCH", "params": {"query": "x"}});
         assert_eq!(b.judge(&Caller::Brain, &t, "connector", call.clone()).unwrap().2.risk, crate::policy::Risk::Read);
         // its own results tainted the task: reading more from the same app still runs
@@ -1219,8 +1240,13 @@ Checked the page at 9."] { assert!(nothing(quiet), "{quiet:?}"); }
         // after reading mail too, the search could carry the mail out: it asks
         b.taint_sources.lock().unwrap().entry(t.clone()).or_default().insert("acct_gmail".into());
         assert_eq!(b.judge(&Caller::Brain, &t, "connector", call.clone()).unwrap().2.risk, crate::policy::Risk::Danger);
+        // an allowed action that sends something could carry the mail out just the same: it asks too
+        assert_eq!(b.judge(&Caller::Brain, &t, "connector", post).unwrap().2.risk, crate::policy::Risk::Danger);
         // tainted with no record of where from (a restart): asks
         b.taint_sources.lock().unwrap().clear();
+        assert_eq!(b.judge(&Caller::Brain, &t, "connector", call.clone()).unwrap().2.risk, crate::policy::Risk::Danger);
+        // and one search later it still asks: the unknown private data (an attachment, a parent's mail) is still there
+        b.taint(&t, "acct_search".into());
         assert_eq!(b.judge(&Caller::Brain, &t, "connector", call).unwrap().2.risk, crate::policy::Risk::Danger);
     }
 
@@ -1247,6 +1273,14 @@ Checked the page at 9."] { assert!(nothing(quiet), "{quiet:?}"); }
         let r = brain(&b, "tool.call", json!({"task_id": t, "name": "write_file", "args": {"path": "/home/agent/never.txt", "content": "x"}})).await;
         assert!(r["text"].as_str().unwrap().starts_with("NOT DONE: the record of this action could not be saved"), "{r}");
         assert!(!std::path::Path::new("/home/agent/never.txt").exists());
+    }
+
+    #[tokio::test] async fn a_message_that_cannot_be_saved_is_an_error_not_a_sent_message() {
+        let b = test_broker();
+        b.store.break_on_purpose();
+        b.store.exec("DROP TABLE tasks", params![]);
+        let r = b.handle(&Caller::Human("pi".into()), "task.submit", json!({"prompt": "hello"})).await;
+        assert!(r.is_err(), "the app must keep the words: {r:?}");
     }
 
     #[tokio::test] async fn handoff_survives_restarts_without_repeating() {

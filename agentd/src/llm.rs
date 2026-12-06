@@ -60,8 +60,26 @@ pub async fn chat(http: &reqwest::Client, t: &Target, messages: &[Value], tools:
     }
 }
 
+/// Messages for an OpenAI-style server: Claude's own fields removed, and system messages in a row joined into one
+/// (some local chat templates take only one; the fixed part stays first, so prefix caching still works).
+fn openai_messages(messages: &[Value]) -> Vec<Value> {
+    let mut out: Vec<Value> = vec![];
+    for m in messages {
+        let mut m = m.clone();
+        if let Some(o) = m.as_object_mut() { o.remove("_anthropic"); o.remove("_anthropic_for"); }
+        if let Some(last) = out.last_mut() {
+            if last["role"] == "system" && m["role"] == "system" && last["content"].is_string() && m["content"].is_string() {
+                last["content"] = json!(format!("{}\n\n{}", last["content"].as_str().unwrap_or(""), m["content"].as_str().unwrap_or("")));
+                continue;
+            }
+        }
+        out.push(m);
+    }
+    out
+}
+
 async fn openai(http: &reqwest::Client, t: &Target, messages: &[Value], tools: &[Value], effort: Option<&str>) -> anyhow::Result<Value> {
-    let msgs: Vec<Value> = messages.iter().map(|m| { let mut m = m.clone(); if let Some(o) = m.as_object_mut() { o.remove("_anthropic"); o.remove("_anthropic_for"); } m }).collect();
+    let msgs = openai_messages(messages);
     let mut body = json!({"model": t.model, "messages": msgs});
     if !tools.is_empty() { body["tools"] = json!(tools); body["tool_choice"] = json!("auto"); }
     if let Some(e) = effort { if t.provider != "local" { body["reasoning_effort"] = json!(e); } }
@@ -338,6 +356,14 @@ mod tests {
         let u = json!({"input_tokens": 1_000_000, "cache_read_input_tokens": 1_000_000, "cache_creation_input_tokens": 0, "output_tokens": 1_000_000});
         assert!((anthropic_cost("claude-haiku-5-5", &u).unwrap() - 0.61).abs() < 1e-9);
         assert!(anthropic_cost("claude-unknown", &u).is_none());
+    }
+    #[test] fn openai_servers_get_one_system_message() {
+        let m = vec![json!({"role": "system", "content": "persona and rules"}), json!({"role": "system", "content": "Now: 9:41 AM"}),
+                     json!({"role": "user", "content": "hi"}), json!({"role": "assistant", "content": "yo", "_anthropic_for": "x"})];
+        let o = openai_messages(&m);
+        assert_eq!(o.len(), 3);
+        assert_eq!(o[0]["content"], "persona and rules\n\nNow: 9:41 AM");
+        assert!(o[2].get("_anthropic_for").is_none());
     }
     #[test] fn role_fallback() {
         let cfg = Config::from_str("").unwrap();

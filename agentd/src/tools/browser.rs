@@ -143,10 +143,12 @@ impl Browser {
             Some(t) => pages.into_iter().find(|p| p["id"] == t).context("no such tab")?,
             None => match pages.into_iter().next() { Some(p) => p, None => self.new_tab(ctx, "about:blank").await? },
         };
-        // a tab in use moves to the back of the line, so the one closed for room is an idle one
+        // a tab in use moves to the back of the line, so the one closed for room is an idle one; a tab the agent
+        // did not open itself (a sign-in popup, one you opened during Take over) joins the line once it is used
         if let Some(id) = p["id"].as_str() {
             let mut o = self.opened.lock().unwrap();
-            if let Some(i) = o.iter().position(|t| t == id) { let t = o.remove(i); o.push(t); }
+            o.retain(|t| t != id);
+            o.push(id.to_string());
         }
         let url = p["webSocketDebuggerUrl"].as_str().context("tab has no debugger url (DevTools open?)")?;
         let (ws, _) = tokio_tungstenite::connect_async(url).await?;

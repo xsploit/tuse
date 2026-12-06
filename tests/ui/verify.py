@@ -101,6 +101,12 @@ with sync_playwright() as pw:
         space.get_by_role('button',name='Checked',exact=True).wait_for()
         page.get_by_role('button',name='Close',exact=True).click()
         page.get_by_role('button',name='Chat',exact=True).click()
+        # back from other pages, the chat still opens at its newest message and follows a photo that loads late
+        page.locator('#content > article.turn').last.wait_for()
+        at_end(page)
+        page.evaluate("document.styleSheets[0].insertRule('#content > :last-child{padding-bottom:600px}', document.styleSheets[0].cssRules.length)")
+        at_end(page)
+        page.evaluate("document.styleSheets[0].deleteRule(document.styleSheets[0].cssRules.length - 1)")
         # links inside bold text, and bare addresses, become links; unsafe ones stay text
         links = page.evaluate(r"""() => { const d = document.createElement('div');
           renderResult(d, "- **[Dispatch is retiring](https://mail.example/a)** soon\n- **Access for [Composio](https://mail.example/b).** See https://example.com/x. [bad](javascript:alert(1))");

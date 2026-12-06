@@ -141,7 +141,7 @@ pub async fn run_simple(program: &str, args: &[&str]) -> String {
 
 // ------------------------------------------------------------- shell + jobs
 #[derive(Default)]
-pub struct JobState { pub out: String, pub code: Option<i32>, pub pid: u32, pub command: String }
+pub struct JobState { pub out: String, pub code: Option<i32>, pub pid: u32, pub command: String, pub ended: Option<std::time::Instant> }
 #[derive(Default, Clone)]
 pub struct Jobs(pub Arc<Mutex<HashMap<String, Arc<Mutex<JobState>>>>>);
 
@@ -180,7 +180,7 @@ pub async fn shell(ctx: &Ctx, a: &Value) -> anyhow::Result<ToolOut> {
         // reaped: the number may now belong to another process, so it is never signalled again
         st2.lock().unwrap().pid = 0;
         tokio::time::sleep(Duration::from_millis(50)).await; // let readers drain
-        st2.lock().unwrap().code = Some(code);
+        { let mut s = st2.lock().unwrap(); s.code = Some(code); s.ended = Some(std::time::Instant::now()); }
     });
     let yield_s = a["yield_s"].as_u64().unwrap_or(10).min(600);
     let _ = tokio::time::timeout(Duration::from_secs(yield_s), async {
@@ -196,7 +196,13 @@ pub async fn shell(ctx: &Ctx, a: &Value) -> anyhow::Result<ToolOut> {
     {
         // finished jobs are kept to be read, but not for ever: each holds its output in memory
         let mut jobs = ctx.jobs.0.lock().unwrap();
-        if jobs.len() >= 32 { jobs.retain(|_, j| j.lock().unwrap().code.is_none()); }
+        // the ones that finished longest ago go first, so output that just arrived can still be read
+        if jobs.len() >= 32 {
+            let mut done: Vec<(std::time::Instant, String)> = jobs.iter()
+                .filter_map(|(k, j)| { let j = j.lock().unwrap(); j.code.map(|_| (j.ended.unwrap_or_else(std::time::Instant::now), k.clone())) }).collect();
+            done.sort();
+            for (_, k) in done.into_iter().take(jobs.len() + 1 - 24) { jobs.remove(&k); }
+        }
         jobs.insert(id.clone(), st.clone());
     }
     std::mem::drop(waiter);

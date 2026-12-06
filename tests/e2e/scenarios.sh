@@ -215,8 +215,9 @@ conversation() {
     id=$(rpc task.submit "$(jq -nc --arg chat "$chat" '{prompt:"side-chat",$chat}')" | jq -er .id)
     finish side-chat
     side=$(jq -sc "$current"'[.[] | select(current == "side-chat")][0].messages | map(.role)' "$state/requests.jsonl")
-    # no history from other chats: the cached instructions, the per-task part, then the message
-    test "$side" = '["system","system","user"]'
+    # no history from other chats: the instructions (cached part first, joined into one system message for
+    # OpenAI-style servers), then the message
+    test "$side" = '["system","user"]'
 }
 screen() {
     # the live screen is token-gated and never serves files from outside the noVNC package

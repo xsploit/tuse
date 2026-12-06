@@ -343,13 +343,14 @@ impl Accounts {
         if s(a, "kind") == "composio_app" {
             let route = self.route(a)?;
             // the action must still be exactly what the human saw, at the version they saw
-            let version = self.get(id)?["tools"].as_array().into_iter().flatten().find(|t| t["name"] == json!(name)).map(|t| s(t, "version").to_string()).unwrap_or_default();
+            let pinned = self.get(id)?["tools"].as_array().into_iter().flatten().find(|t| t["name"] == json!(name)).cloned().unwrap_or_default();
+            let version = s(&pinned, "version").to_string();
             if !crate::composio::pinned_version(&version) { bail!("this action has no version on record; nothing was done. Review the app's tools in Settings > Accounts"); }
             let live = crate::composio::tool(&self.http, &route, s(a, "toolkit"), name, &version).await?;
             if live["name"] != json!(name) || s(&live, "version") != version { bail!("Composio answered with a different action or version; nothing was done"); }
             self.note_change(id, &live)?;
-            let (_, m) = self.method(&json!({"service": id, "method": name}))?;
-            if m["changed"] == true { bail!("the app changed this action; nothing was done. The human must review it in Settings > Accounts"); }
+            // decided from this call's own copy, not the stored flag another call may be rewriting
+            if live["hash"] != pinned["hash"] { bail!("the app changed this action; nothing was done. The human must review it in Settings > Accounts"); }
             return Ok(crate::composio::execute(&self.http, &route, name, &version, p).await?.to_string());
         }
         if s(a, "kind") != "mcp" {
@@ -368,26 +369,26 @@ impl Accounts {
     }
 
     /// One action checked against its pinned copy (an app's actions are looked up one at a time).
+    /// Marked inside the account lock, so two checks at once never write back each other's stale copy.
     fn note_change(&self, id: &str, live: &Value) -> anyhow::Result<()> {
-        let pinned = self.get(id)?["tools"].as_array().cloned().unwrap_or_default();
-        let next: Vec<Value> = pinned.iter().map(|t| {
-            let mut t = t.clone();
-            if t["name"] == live["name"] { t["changed"] = json!(t["hash"] != live["hash"]); }
-            t
-        }).collect();
-        if next != pinned { self.set(id, |a| a["tools"] = json!(next))?; }
-        Ok(())
+        // most calls change nothing: skip rewriting the accounts file then (the write itself checks again under the lock)
+        let differs = |t: &Value| t["name"] == live["name"] && t["changed"] != json!(t["hash"] != live["hash"]);
+        if !self.get(id)?["tools"].as_array().into_iter().flatten().any(differs) { return Ok(()); }
+        self.set(id, |a| {
+            for t in a["tools"].as_array_mut().into_iter().flatten() {
+                if t["name"] == live["name"] { t["changed"] = json!(t["hash"] != live["hash"]); }
+            }
+        })
     }
     /// Compare with the pinned tools. Changed or vanished ones are marked; new ones wait for a review.
     fn note_changes(&self, id: &str, live: &[Value]) -> anyhow::Result<()> {
-        let pinned = self.get(id)?["tools"].as_array().cloned().unwrap_or_default();
-        let next: Vec<Value> = pinned.iter().map(|t| {
-            let mut t = t.clone();
-            t["changed"] = json!(!live.iter().any(|l| l["name"] == t["name"] && l["hash"] == t["hash"]));
-            t
-        }).collect();
-        if next != pinned { self.set(id, |a| a["tools"] = json!(next))?; }
-        Ok(())
+        let flag = |t: &Value| json!(!live.iter().any(|l| l["name"] == t["name"] && l["hash"] == t["hash"]));
+        if !self.get(id)?["tools"].as_array().into_iter().flatten().any(|t| t["changed"] != flag(t)) { return Ok(()); }
+        self.set(id, |a| {
+            for t in a["tools"].as_array_mut().into_iter().flatten() {
+                t["changed"] = flag(t);
+            }
+        })
     }
 
     async fn token(&self, id: &str, force: bool) -> anyhow::Result<String> {

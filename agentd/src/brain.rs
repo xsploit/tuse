@@ -562,7 +562,7 @@ impl Run {
     async fn with_attachments(&self, c: &mut Client, task: &str) -> Value {
         let (mut note, mut images) = (String::new(), vec![]);
         for id in &self.attachments {
-            let Ok(file) = c.call("file.get", json!({"id": id})).await else { continue };
+            let Ok(file) = c.call("file.get", json!({"id": id, "task": self.task_id})).await else { continue };
             let mime = file["mime"].as_str().unwrap_or("");
             match save_to_library(id, &file) {
                 Ok(p) => note.push_str(&format!("\n[attached file: {p} ({mime})]")),
