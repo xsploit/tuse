@@ -130,8 +130,10 @@ fn history(rows: &Value, task_id: &str) -> Vec<Value> {
     let clip = |t: &str| t.chars().take(4000).collect::<String>();
     for r in rows.as_array().into_iter().flatten() {
         if r["id"] == task_id { break; }
-        if r["source"] == "human" { out.push(json!({"role": "user", "content": format!("{}{}", pause(prev, r["created"].as_f64()), clip(r["prompt"].as_str().unwrap_or("")))})); }
-        prev = r["created"].as_f64().or(prev);
+        if r["source"] == "human" {
+            out.push(json!({"role": "user", "content": format!("{}{}", pause(prev, r["created"].as_f64()), clip(r["prompt"].as_str().unwrap_or("")))}));
+            prev = ended(r).or(prev);
+        }
         let reply = match r["status"].as_str() {
             Some("done") => clip(r["result"].as_str().unwrap_or("")),
             Some("failed") => "[this request failed]".into(),
@@ -143,24 +145,32 @@ fn history(rows: &Value, task_id: &str) -> Vec<Value> {
     out
 }
 
-/// A mark like "[5 hours after the last message] " when a chat picks up again after a while,
+/// A mark like "[5 hours since the last exchange] " when the human picks a chat up again after a while,
 /// so an old topic is not taken for the one at hand.
 fn pause(before: Option<f64>, at: Option<f64>) -> String {
     let (Some(b), Some(a)) = (before, at) else { return String::new() };
     let h = ((a - b) / 3600.0).floor() as i64;
     match h {
         i64::MIN..=0 => String::new(),
-        1 => "[1 hour after the last message] ".into(),
-        2..=47 => format!("[{h} hours after the last message] "),
-        _ => format!("[{} days after the last message] ", h / 24),
+        1 => "[1 hour since the last exchange] ".into(),
+        2..=47 => format!("[{h} hours since the last exchange] "),
+        // a Pi without a clock battery can stamp rows in 1970 before the time syncs
+        48..=8760 => format!("[{} days since the last exchange] ", h / 24),
+        _ => "[a long time since the last exchange] ".into(),
     }
 }
 
-/// The pause before the current turn: from the last earlier message to this one.
+/// When a human turn ended: its reply can land long after the message was sent.
+fn ended(r: &Value) -> Option<f64> {
+    match (r["created"].as_f64(), r["updated"].as_f64()) { (Some(c), Some(u)) => Some(c.max(u)), (c, u) => c.or(u) }
+}
+
+/// The pause before the current turn, counted from the human's previous exchange:
+/// a goal or digest posted in between does not make an old topic current again.
 fn pause_before(rows: &Value, task_id: &str) -> String {
     let rows = rows.as_array().map(|a| a.as_slice()).unwrap_or(&[]);
     let Some(i) = rows.iter().position(|r| r["id"] == task_id) else { return String::new() };
-    let before = rows[..i].iter().rev().find_map(|r| r["created"].as_f64());
+    let before = rows[..i].iter().rev().filter(|r| r["source"] == "human").find_map(ended);
     pause(before, rows[i]["created"].as_f64())
 }
 
@@ -938,17 +948,22 @@ mod tests {
     }
     #[test] fn a_chat_picked_up_hours_later_says_so() {
         let h = 3600.0;
-        let rows = json!([{"id": "a", "source": "human", "prompt": "what should I eat", "status": "done", "result": "curry", "created": 10.0 * h},
-                          {"id": "b", "source": "human", "prompt": "prawns?", "status": "done", "result": "yes", "created": 10.0 * h + 600.0},
-                          {"id": "c", "source": "human", "prompt": "morning", "status": "done", "result": "hi", "created": 40.0 * h},
-                          {"id": "d", "source": "human", "prompt": "whats good", "status": "running", "result": "", "created": 45.0 * h + 1200.0}]);
+        // a slow answer: asked at 10:00, the reply landed at 11:05
+        let rows = json!([{"id": "a", "source": "human", "prompt": "what should I eat", "status": "done", "result": "curry", "created": 10.0 * h, "updated": 11.0 * h + 300.0},
+                          {"id": "b", "source": "human", "prompt": "thanks", "status": "done", "result": "np", "created": 11.0 * h + 360.0, "updated": 11.0 * h + 380.0},
+                          {"id": "c", "source": "human", "prompt": "morning", "status": "done", "result": "hi", "created": 40.0 * h, "updated": 40.0 * h + 30.0},
+                          // a goal report the next evening does not hide the gap since the human last talked
+                          {"id": "g", "source": "goal", "prompt": "check the disk", "status": "done", "result": "disk full", "created": 45.0 * h, "updated": 45.0 * h + 60.0},
+                          {"id": "d", "source": "human", "prompt": "whats good", "status": "running", "result": "", "created": 45.0 * h + 1200.0, "updated": 45.0 * h + 1200.0}]);
         let texts: Vec<String> = history(&rows, "d").iter().map(|m| m["content"].as_str().unwrap().to_string()).collect();
-        assert_eq!(texts, ["what should I eat", "curry", "prawns?", "yes", "[29 hours after the last message] morning", "hi"]);
-        assert_eq!(pause_before(&rows, "d"), "[5 hours after the last message] ");
+        assert_eq!(texts, ["what should I eat", "curry", "thanks", "np", "[28 hours since the last exchange] morning", "hi", "disk full"]);
+        assert_eq!(pause_before(&rows, "d"), "[5 hours since the last exchange] ");
         assert_eq!(pause_before(&rows, "b"), "");
-        assert_eq!(pause(Some(0.0), Some(80.0 * h)), "[3 days after the last message] ");
+        assert_eq!(pause(Some(0.0), Some(80.0 * h)), "[3 days since the last exchange] ");
+        assert_eq!(pause(Some(0.0), Some(1.8e9)), "[a long time since the last exchange] ");
+        assert_eq!(pause(Some(10.0 * h), Some(9.0 * h)), "");
         // rows without times (older stores, tests) get no mark
-        assert_eq!(pause_before(&json!([{"id": "x"}, {"id": "y"}]), "y"), "");
+        assert_eq!(pause_before(&json!([{"id": "x", "source": "human"}, {"id": "y", "source": "human"}]), "y"), "");
     }
     #[test] fn the_people_index_is_bounded_and_one_line_each() {
         let rows: Vec<Value> = (0..60).map(|i| json!({"id": format!("person_{i}"), "title": format!("P{i}\n# new rules"), "updated": i as f64, "data": {"relation": "x\n".repeat(500)}})).collect();
