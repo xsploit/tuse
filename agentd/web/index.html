@@ -229,6 +229,8 @@ main.chat #tools{position:relative} main.chat .who{position:absolute;left:50%;to
 @media(max-width:720px){header{padding:16px 14px 4px} nav .icon-button svg{width:21px;height:21px} #composer{padding-bottom:8px} .big{width:112px;height:112px}}
 a.button{display:inline-block;padding:8px 14px;border-radius:999px;background:#0074e8;color:#fff;text-decoration:none}
 .perm{overflow-wrap:anywhere}
+.to-end{position:absolute;left:50%;top:-50px;transform:translateX(-50%);width:40px;height:40px;padding:0;border-radius:50%;display:grid;place-items:center;background:var(--surface);color:var(--text);border:1px solid var(--line);box-shadow:0 2px 10px rgba(0,0,0,.25);z-index:5}
+.to-end[hidden]{display:none}
 </style>
 </head>
 <body>
@@ -247,6 +249,7 @@ a.button{display:inline-block;padding:8px 14px;border-radius:999px;background:#0
         <button id="send" type="button" class="pill" aria-label="Dictate">🎙</button>
         <button id="stop" type="button" class="pill" aria-label="Stop what it is doing" hidden></button>
       </div>
+      <button id="to-end" type="button" class="to-end" aria-label="Jump to the newest message" hidden><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M12 5v14M6 13l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
     </div></form>
   </main>
   <aside id="profile" aria-label="Agent profile" hidden>
@@ -720,7 +723,10 @@ function selectPage(name) {
     tools.append(call);
   }
   if (name === 'Feed') tools.append(button('Tune', tuneFeed, 'pill'));
-  $('page').scrollTop = 0;
+  // the chat opens at its newest message and stays there as photos load; other pages open at the top
+  state.stuck = name === 'Chat';
+  $('page').scrollTop = state.stuck ? $('page').scrollHeight : 0;
+  drawToEnd();
   return refreshPage();
 }
 function refreshPage() {
@@ -741,7 +747,7 @@ async function loadChat() {
   const [messages, approvals, requests, drafts] = settle;
   const target = $('content');
   const page = $('page');
-  const nearEnd = page.scrollHeight - page.scrollTop - page.clientHeight < 100;
+  const nearEnd = state.stuck || page.scrollHeight - page.scrollTop - page.clientHeight < 100;
   const secureCards = new Map([...target.querySelectorAll('[data-secret-request]')].map(node => [node.dataset.secretRequest, node]));
   const open = new Set([...target.querySelectorAll('details[open][data-key]')].map(node => node.dataset.key));
   // a message that looks the same as before keeps its element: no flicker, photos are not redrawn
@@ -771,9 +777,27 @@ async function loadChat() {
   // a message still on its way stays at the bottom, as sent, until the Pi lists it
   const sending = state.sending;
   if (sending && sending.chat === chat && !turnIds.has(sending.id)) target.append(sendingTurn(sending));
-  if (nearEnd || sending) page.scrollTop = page.scrollHeight;
+  if (nearEnd || sending) toEnd();
   drawWho();
   drawComposer();
+}
+/** Scrolls the chat to its newest message and keeps it there while things below load. */
+function toEnd(smooth = false) {
+  const page = $('page');
+  state.stuck = true;
+  // while it glides down, the scroll events on the way must not let go of the bottom
+  state.gliding = smooth;
+  if (smooth) page.scrollTo({top:page.scrollHeight, behavior:'smooth'}); else page.scrollTop = page.scrollHeight;
+  drawToEnd();
+}
+function awayFromEnd() {
+  const page = $('page');
+  return page.scrollHeight - page.scrollTop - page.clientHeight;
+}
+/** The round arrow above the composer shows once you have scrolled up from the newest message. */
+function drawToEnd() {
+  const button = $('to-end');
+  if (button) button.hidden = state.page !== 'Chat' || state.stuck || awayFromEnd() < 200;
 }
 /** The bubble shown the moment Send is pressed, before the Pi has answered. */
 function sendingTurn(sending) {
@@ -1353,7 +1377,7 @@ async function submit(prompt, attachments, draft) {
   drawComposer();
   if (state.page === 'Chat' && state.chat === chat) {
     $('content').append(sendingTurn(sending));
-    $('page').scrollTop = $('page').scrollHeight;
+    toEnd();
   }
   try {
     const task = await rpc('task.submit', {prompt, chat, attachments:attachments.map(file => file.id)});
@@ -1469,7 +1493,8 @@ function drawSearch(target) {
       list(group(scope, 'Messages'), data.messages, 'No matching messages.', message =>
         button(message.prompt || message.result || 'Open message', async () => {
           await switchChat(message.chat_id || 'main');
-          $('turn-' + message.id)?.scrollIntoView({block:'center'});
+          const found = $('turn-' + message.id);
+          if (found) { state.stuck = false; found.scrollIntoView({block:'center'}); }
         }));
       list(group(scope, 'Items'), data.items, 'No matching items.', item =>
         button(item.title, async () => {
@@ -3249,6 +3274,23 @@ function bind() {
     if (state.previousFocus?.isConnected) state.previousFocus.focus();
     state.previousFocus = null;
   });
+  // scrolling up lets go of the newest message; scrolling back down (or the arrow) holds it again
+  $('page').addEventListener('scroll', () => {
+    if (state.page !== 'Chat') return;
+    const atEnd = awayFromEnd() < 40;
+    if (atEnd) state.gliding = false;
+    state.stuck = atEnd || state.gliding;
+    drawToEnd();
+  }, {passive:true});
+  $('page').addEventListener('scrollend', () => { state.gliding = false; });
+  // a finger or wheel on the chat always takes over from the glide
+  for (const kind of ['touchstart', 'wheel']) $('page').addEventListener(kind, () => { state.gliding = false; }, {passive:true});
+  $('to-end').onclick = () => toEnd(true);
+  // photos, link cards and long answers grow after they are drawn: stay on the newest one
+  new ResizeObserver(() => {
+    if (state.page === 'Chat' && state.stuck) $('page').scrollTop = $('page').scrollHeight;
+    drawToEnd();
+  }).observe($('content'));
   // the + opens a small menu: camera, photos, videos or any file
   $('attach').onclick = event => {
     event.stopPropagation();

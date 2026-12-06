@@ -8,6 +8,13 @@ from playwright.sync_api import expect, sync_playwright
 out = Path(sys.argv[1])
 out.mkdir(parents=True, exist_ok=True)
 errors = []
+def at_end(page):
+    # the page's CSP blocks wait_for_function, so poll from here
+    for _ in range(50):
+        if page.locator('#page').evaluate('(node) => node.scrollHeight - node.scrollTop - node.clientHeight') < 40:
+            return
+        page.wait_for_timeout(100)
+    raise AssertionError('chat did not reach its newest message')
 with sync_playwright() as pw:
     browser = pw.chromium.launch(channel='msedge', headless=True, args=['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream'])
     for width, height in [(390,844),(1440,900)]:
@@ -18,8 +25,25 @@ with sync_playwright() as pw:
         page.locator('.approval').first.wait_for()
         page.get_by_role('button',name='Draft the checklist',exact=True).wait_for()
         page.get_by_role('button',name='Download workshop-notes.txt',exact=True).wait_for()
+        # the chat opens at its newest message, and the round arrow brings you back after scrolling up
+        away = '(node) => node.scrollHeight - node.scrollTop - node.clientHeight'
+        to_end = page.get_by_role('button',name='Jump to the newest message',exact=True)
+        at_end(page)
+        expect(to_end).to_be_hidden()
+        # a photo that finishes loading after the chat is drawn still leaves you at the newest message
+        page.evaluate("document.styleSheets[0].insertRule('#content > :last-child{padding-bottom:600px}', document.styleSheets[0].cssRules.length)")
+        at_end(page)
+        page.evaluate("document.styleSheets[0].deleteRule(document.styleSheets[0].cssRules.length - 1)")
         page.locator('#page').evaluate('(node) => node.scrollTop = 0')
+        if page.locator('#page').evaluate(away) > 200:
+            expect(to_end).to_be_visible()
+            page.screenshot(path=out / f'{width}-ToEnd.png')
+            to_end.click()
+            at_end(page)
+            expect(to_end).to_be_hidden()
+            page.locator('#page').evaluate('(node) => node.scrollTop = 0')
         page.screenshot(path=out / f'{width}-Chat.png')
+        page.locator('#page').evaluate('(node) => node.scrollTop = node.scrollHeight')
         # voice message: trash drops it, stop edits, the arrow sends
         record = page.get_by_role('button',name='Record a voice message')
         record.click()
