@@ -14,6 +14,7 @@ async fn caller(conn: &zbus::Connection, hdr: &zbus::message::Header<'_>, b: &Br
     let proxy = zbus::fdo::DBusProxy::new(conn).await?;
     let uid = proxy.get_connection_unix_user(sender.clone().into()).await?;
     let pid = proxy.get_connection_unix_process_id(sender.clone().into()).await.unwrap_or(0) as i32;
+    if crate::broker::peer_refused(pid) { return Err(zbus::fdo::Error::AccessDenied("not from a program the agent started".into())); }
     Ok(match classify_peer(uid, pid, b.agent_uid) { Caller::Human(n) => Caller::Human(format!("dbus:{n}")), c => c })
 }
 

@@ -8,6 +8,12 @@ from playwright.sync_api import expect, sync_playwright
 out = Path(sys.argv[1])
 out.mkdir(parents=True, exist_ok=True)
 errors = []
+def tiny_png():
+    # a real 2x2 PNG, built here so the test needs no image file
+    import struct, zlib
+    chunk = lambda kind, data: struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data) & 0xffffffff)
+    rows = b''.join(b'\x00' + b'\xff\x40\x40' * 2 for _ in range(2))
+    return b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', 2, 2, 8, 2, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(rows)) + chunk(b'IEND', b'')
 def at_end(page):
     # the page's CSP blocks wait_for_function, so poll from here
     for _ in range(50):
@@ -17,7 +23,14 @@ def at_end(page):
     away = page.locator('#page').evaluate('(node) => [node.scrollHeight, node.scrollTop, node.clientHeight]')
     raise AssertionError(f'chat did not reach its newest message (height, top, view: {away})')
 with sync_playwright() as pw:
-    browser = pw.chromium.launch(channel='msedge', headless=True, args=['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream'])
+    # Edge first; Chrome when Edge cannot start (for example halfway through an update)
+    def launch(channel):
+        return pw.chromium.launch(channel=channel, headless=True, args=['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream'])
+    try:
+        browser = launch('msedge')
+    except Exception as e:
+        print('Edge did not start, using Chrome:', str(e).splitlines()[0])
+        browser = launch('chrome')
     for width, height in [(390,844),(1440,900)]:
         page = browser.new_page(viewport={'width':width,'height':height},accept_downloads=True)
         page.on('pageerror', lambda e: errors.append(str(e)))
@@ -127,6 +140,16 @@ with sync_playwright() as pw:
         with page.expect_download() as download:
             page.get_by_role('button',name='Download workshop-notes.txt',exact=True).click()
         assert download.value.suggested_filename == 'workshop-notes.txt'
+        # a photo shows its picture: the page's own rules (CSP) must allow the blob: address it is drawn from
+        page.locator('#files').set_input_files({'name':'dot.png','mimeType':'image/png','buffer':tiny_png()})
+        page.get_by_role('button',name='Remove dot.png',exact=True).wait_for()
+        drawn = 0
+        for _ in range(50):
+            drawn = page.evaluate("Math.max(0, ...[...document.querySelectorAll('#attachments img')].map(i => i.complete ? i.naturalWidth : 0))")
+            if drawn: break
+            page.wait_for_timeout(100)
+        assert drawn > 0, 'the attached photo did not draw: ' + page.evaluate("[...document.querySelectorAll('#attachments img')].map(i => i.src.slice(0, 30)).join(', ') || 'no img'")
+        page.get_by_role('button',name='Remove dot.png',exact=True).click()
         page.locator('#files').set_input_files({'name':'demo.txt','mimeType':'text/plain','buffer':b'hello'})
         page.get_by_role('button',name='Remove demo.txt',exact=True).wait_for()
         page.get_by_role('textbox',name='Message',exact=True).fill('Read the attached demo.')

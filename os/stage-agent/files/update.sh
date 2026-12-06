@@ -50,24 +50,41 @@ healthy() {
 }
 # every failure after the first file is replaced comes back here, so nothing is left half-installed
 rollback() {
-	for f in "$STATE"/old/*; do [ -f "$f" ] || continue; n="$(basename "$f")"; install -m0755 -o root -g root "$f" "${DEST[$n]}.new" && mv -f "${DEST[$n]}.new" "${DEST[$n]}" || true; done
+	bad=0
+	rm -f "$STATE/backup.tmp"
+	for f in "$STATE"/old/*; do [ -f "$f" ] || continue; n="$(basename "$f")"
+		{ install -m0755 -o root -g root "$f" "${DEST[$n]}.new" && mv -f "${DEST[$n]}.new" "${DEST[$n]}"; } || { bad=1; say "could not put back $n"; }
+	done
+	sync
+	# keep the backup (and the mark) until it is really back in place
+	[ "$bad" = 1 ] || rm -f "$STATE/installing"
 	systemctl restart piagent-broker piagent-brain || true
 	# never try this package again
 	cp "$W/p.sig" "$STATE/last.sig"; clean_drop; say "version $new did not start properly; went back to $old"; exit 1
 }
-rm -rf "$STATE/old"; mkdir "$STATE/old"
 for f in "$W"/x/files/*; do
 	n="$(basename "$f")"; d="${DEST[$n]:-}"
 	[ -n "$d" ] && [ -f "$f" ] && [ ! -L "$f" ] || { say "refused: unexpected file $n"; clean_drop; exit 1; }
 done
+# old/ holds the last version that passed its health check. An install cut short (power lost)
+# leaves the "installing" mark: then old/ still holds that good version and must not be replaced
+# with the half-installed files.
+if [ -f "$STATE/installing" ]; then say "an earlier install was cut short; keeping the backup of the last working version"
+else rm -rf "$STATE/old"; mkdir "$STATE/old"; fi
+echo "$new" > "$STATE/installing"; sync
 for f in "$W"/x/files/*; do
 	n="$(basename "$f")"; d="${DEST[$n]}"
-	[ ! -e "$d" ] || cp -p "$d" "$STATE/old/$n" || rollback
+	# a file already in old/ was saved before the cut-short install touched it
+	# copied under another name first: a backup cut short by power loss is never taken for a good one
+	[ -e "$STATE/old/$n" ] || [ ! -e "$d" ] || { cp -p "$d" "$STATE/backup.tmp" && sync && mv -f "$STATE/backup.tmp" "$STATE/old/$n"; } || rollback
 	{ install -m0755 -o root -g root "$f" "$d.new" && mv -f "$d.new" "$d"; } || rollback
 done
+sync
 systemctl restart piagent-broker piagent-brain || true; ok=0
 if healthy; then
-	echo "$new" > "$STATE/version"; cp "$W/p.sig" "$STATE/last.sig"; clean_drop; say "installed version $new"
+	# the mark goes first: once it is gone the next update starts a fresh backup of these working files
+	rm -f "$STATE/installing"; sync
+	echo "$new" > "$STATE/version"; cp "$W/p.sig" "$STATE/last.sig"; clean_drop; sync; say "installed version $new"
 else
 	rollback
 fi

@@ -52,7 +52,23 @@ pub async fn window(ctx: &Ctx, a: &Value) -> anyhow::Result<ToolOut> {
     Ok(ToolOut::text(if code == 0 { format!("{action}: ok") } else { format!("{action} failed (exit {code}): {out}") }))
 }
 
+/// The system file of an app installed for the desktop (a .desktop entry), as opposed to a script or a
+/// program path. Only the system folders count: an entry the agent wrote into its own home is not an app.
+pub fn installed_app_path(app: &str) -> Option<String> {
+    let id = app.trim_end_matches(".desktop");
+    if id.is_empty() || id.contains('/') || id.starts_with('.') { return None; }
+    desktop_dirs().iter().map(|d| format!("{d}/{id}.desktop")).find(|p| std::path::Path::new(p).is_file())
+}
+pub fn is_installed_app(app: &str) -> bool { installed_app_path(app).is_some() }
 fn desktop_dirs() -> Vec<String> {
+    // tests see one installed app, chromium, whatever this machine has
+    #[cfg(test)] {
+        let d = std::env::temp_dir().join("piagent-test-apps");
+        let _ = std::fs::create_dir_all(&d);
+        let _ = std::fs::write(d.join("chromium.desktop"), "[Desktop Entry]\nName=Chromium\nExec=chromium\n");
+        return vec![d.to_string_lossy().into()];
+    }
+    #[allow(unreachable_code)]
     vec!["/usr/share/applications".into(), "/usr/local/share/applications".into(), "/var/lib/flatpak/exports/share/applications".into()]
 }
 fn parse_desktop(path: &std::path::Path) -> Option<Value> {
@@ -91,10 +107,10 @@ pub async fn list_apps(a: &Value) -> anyhow::Result<ToolOut> {
 pub async fn launch_app(ctx: &Ctx, a: &Value) -> anyhow::Result<ToolOut> {
     let app = a["app"].as_str().context("app")?;
     let extra: Vec<String> = a["args"].as_array().map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
-    let id = app.trim_end_matches(".desktop");
-    let is_desktop = desktop_dirs().iter().any(|d| std::path::Path::new(&format!("{d}/{id}.desktop")).exists());
+    // an installed app starts from its system file, by path: a look-alike entry in a home folder is never used
+    let installed = installed_app_path(app);
     let mut args: Vec<&str> = vec!["-f"];
-    if is_desktop { args.extend(["gtk-launch", id]); } else { args.push(app); }
+    if let Some(p) = &installed { args.extend(["gio", "launch", p.as_str()]); } else { args.push(app); }
     args.extend(extra.iter().map(|s| s.as_str()));
     let (code, out) = run(user_cmd(ctx, who(a), "setsid", &args), T).await?;
     Ok(ToolOut::text(format!("launched {app} on the {} desktop (exit {code}) {out}", who(a))))

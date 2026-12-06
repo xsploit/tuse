@@ -78,15 +78,19 @@ pub async fn scheduler(b: Arc<Broker>) {
         b.release_held().await;
         for g in b.store.q("SELECT * FROM goals WHERE status='active'", params![]) {
             if due(&g, t, &hhmm) {
-                b.store.exec("UPDATE goals SET last_run=? WHERE id=?", params![t, g["id"].as_str().unwrap_or("")]);
-                let busy = b.store.one("SELECT id FROM tasks WHERE goal_id=? AND status IN ('queued','running')", params![g["id"].as_str().unwrap_or("")]);
-                if busy.is_some() { continue; }
-                let prompt = format!("Scheduled run of goal {}: {}\nCheck what changed since last time. If nothing needs the human, finish quietly with 'nothing new'.",
-                                     g["id"].as_str().unwrap_or(""), g["text"].as_str().unwrap_or(""));
-                // routine checks use the research model, not the (often dearer) one the human talks to
-                b.submit(&prompt, "goal", "researcher", true, g["allow_actions"].as_i64() == Some(1), g["id"].as_str().unwrap_or(""), "");
-                // a one-time goal is finished once it has run
-                if g["once_at"].as_f64().unwrap_or(0.0) > 0.0 { b.store.exec("UPDATE goals SET status='done' WHERE id=?", params![g["id"].as_str().unwrap_or("")]); }
+                let id = g["id"].as_str().unwrap_or("");
+                // a run already waiting (also one queued just before a crash) counts as this run
+                let busy = b.store.one("SELECT id FROM tasks WHERE goal_id=? AND status IN ('queued','running')", params![id]).is_some();
+                if !busy {
+                    let prompt = format!("Scheduled run of goal {id}: {}\nCheck what changed since last time. If nothing needs the human, finish quietly with 'nothing new'.",
+                                         g["text"].as_str().unwrap_or(""));
+                    // routine checks use the research model, not the (often dearer) one the human talks to
+                    let task = b.submit_marked(&prompt, "goal", "researcher", true, g["allow_actions"].as_i64() == Some(1), id, g["tainted"].as_i64() == Some(1));
+                    // not saved (a full disk): the goal stays due and is tried again
+                    if task["status"] == "failed" { continue; }
+                }
+                // marked as run only once the run is queued, so a crash in between cannot lose a reminder
+                b.store.exec("UPDATE goals SET last_run=?, status=CASE WHEN once_at>0 THEN 'done' ELSE status END WHERE id=?", params![t, id]);
             }
         }
         // triage the inbox every 5 minutes if anything new arrived

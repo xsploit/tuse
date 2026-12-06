@@ -405,7 +405,8 @@ impl Run {
             let mut messages = vec![json!({"role": "system", "content": fixed}), json!({"role": "system", "content": changing.trim_start()})];
             let mut gap = String::new();
             if depth == 0 && self.with_history {
-                let rows = c.call("chat.messages", json!({"chat": self.chat, "limit": 13})).await.unwrap_or(json!([]));
+                // up to this turn: a queued turn must not take later messages for history
+                let rows = c.call("chat.messages", json!({"chat": self.chat, "limit": 13, "through": self.task_id})).await.unwrap_or(json!([]));
                 messages.extend(history(&rows, &self.task_id));
                 gap = pause_before(&rows, &self.task_id);
             }
@@ -646,7 +647,7 @@ impl Run {
                     if a["icon"].is_string() { p["data"] = json!({"icon": a["icon"]}); }
                     c.call("item.set", p).await?
                 }
-                "read" => c.call("item.get", json!({"id": g("id")})).await?,
+                "read" => c.call("item.get", json!({"id": g("id"), "task": self.task_id})).await?,
                 _ => c.call("item.list", json!({"kind": "space"})).await?,
             }.to_string(),
             "skill" => match g("action") {
@@ -657,7 +658,7 @@ impl Run {
                 }
                 "save" => c.call("item.add", json!({"task": self.task_id, "kind": "skill", "title": g("name"), "body": g("body"), "data": {"description": g("description"), "learned": true}})).await?,
                 "read" => {
-                    let k = c.call("item.get", json!({"id": g("id")})).await?;
+                    let k = c.call("item.get", json!({"id": g("id"), "task": self.task_id})).await?;
                     if k["kind"] != "skill" || k["status"] != "enabled" { anyhow::bail!("that skill is not enabled by the human"); }
                     k
                 }
@@ -674,7 +675,7 @@ impl Run {
             },
             "people" => {
                 if g("action") != "read" { return Ok(c.call("item.list", json!({"kind": "person", "limit": 500})).await?.to_string()); }
-                let p = c.call("item.get", json!({"id": g("id")})).await?;
+                let p = c.call("item.get", json!({"id": g("id"), "task": self.task_id})).await?;
                 if p["kind"] != "person" { anyhow::bail!("no such person"); }
                 p.to_string()
             }
@@ -711,7 +712,7 @@ impl Run {
                 "A draft card is in the chat. It is NOT sent; the human sends it from their phone.".into()
             }
             "document" => self.make_document(&mut c, a).await?,
-            "search_history" => format!("{}\n{}\n{}", crate::broker::EXT_OPEN, c.call("search", json!({"query": g("query")})).await?, crate::broker::EXT_CLOSE),
+            "search_history" => format!("{}\n{}\n{}", crate::broker::EXT_OPEN, c.call("search", json!({"query": g("query"), "task": self.task_id})).await?, crate::broker::EXT_CLOSE),
             "deep_research" => { c.call("task.research", json!({"id": self.task_id, "why": g("why")})).await?;
                 "Research mode is on for this task: a much bigger budget. Still search first, and send long work to a background helper so the human is not kept waiting.".into() }
             "connect_account" => {
@@ -850,7 +851,9 @@ pub fn trim(messages: &mut [Value]) {
             let t = m["content"].as_str().unwrap_or("");
             if t.len() > 1500 { m["content"] = json!(format!("{}… [older output trimmed]", t.chars().take(1200).collect::<String>())); }
         } else if m["role"] == "user" && m["content"].is_array() {
-            m["content"] = json!("[older images removed]");
+            // keep the words (the request, attachment paths), drop only the pictures
+            let words: Vec<&str> = m["content"].as_array().into_iter().flatten().filter_map(|p| p["text"].as_str()).collect();
+            m["content"] = json!(format!("{}\n[older images removed]", words.join("\n")).trim_start().to_string());
         }
     }
 }
@@ -893,8 +896,12 @@ async fn work(cfg: &Arc<Config>, user: &str, background: bool, slots: usize) -> 
                 if let Some(r) = t["resumed"].as_str() { prompt = format!("{prompt}\n\n[{r}]"); }
                 let res = run.agent(role, prompt, background as u32, false).await;
                 let (status, text) = match res { Ok(s) => ("done", s), Err(e) => ("failed", format!("{e:#}")) };
-                if let Ok(mut c) = Client::connect().await {
-                    let _ = c.call("task.finish", json!({"id": run.task_id, "status": status, "result": text})).await;
+                // a lost answer would leave the task "running" until a restart reran it: keep trying
+                for wait in [1, 2, 5, 10, 30, 60, 120, 0] {
+                    if let Ok(mut c) = Client::connect().await {
+                        if c.call("task.finish", json!({"id": run.task_id, "status": status, "result": text})).await.is_ok() { break; }
+                    }
+                    tokio::time::sleep(Duration::from_secs(wait)).await;
                 }
                 drop(permit);
             });
@@ -985,5 +992,10 @@ mod tests {
         trim(&mut m);
         assert!(m[5]["content"].as_str().unwrap().len() < 2000);
         assert_eq!(m[39]["content"].as_str().unwrap().len(), 20_000);
+        // an old photo message keeps its words, only the picture goes
+        let mut m: Vec<Value> = (0..40).map(|_| json!({"role": "tool", "content": big})).collect();
+        m[3] = json!({"role": "user", "content": [{"type": "text", "text": "what is this?\n[attached file: /home/agent/library/a.png (image/png)]"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]});
+        trim(&mut m);
+        assert_eq!(m[3]["content"], "what is this?\n[attached file: /home/agent/library/a.png (image/png)]\n[older images removed]");
     }
 }

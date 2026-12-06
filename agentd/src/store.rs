@@ -1,5 +1,6 @@
 //! Durable state in one SQLite file: tasks, goals, approvals, rules, inbox,
 //! memory, audit. The brain cannot open it (owned by root, 0600).
+use anyhow::Context;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -57,7 +58,9 @@ pub fn new_id(prefix: &str) -> String {
 }
 
 /// Columns added after the first release; adding one that exists is a harmless error.
-fn migrate(db: &Connection) {
+/// Add the columns newer versions need. A column that is already there is fine; any other failure
+/// stops the broker, so a broken update fails its health check and is rolled back.
+fn migrate(db: &Connection) -> anyhow::Result<()> {
     for c in ["approvals ADD COLUMN risk TEXT DEFAULT ''", "tasks ADD COLUMN chat_id TEXT DEFAULT 'main'",
               "tasks ADD COLUMN attachments TEXT DEFAULT '[]'", "tasks ADD COLUMN reaction TEXT DEFAULT ''",
               "goals ADD COLUMN parent TEXT DEFAULT ''", "goals ADD COLUMN once_at REAL DEFAULT 0", "goals ADD COLUMN note TEXT DEFAULT ''",
@@ -68,10 +71,16 @@ fn migrate(db: &Connection) {
               // how many times the task was claimed: more than one means an earlier run was interrupted
               "tasks ADD COLUMN runs INTEGER DEFAULT 0",
               // when the human answered an approval (or it expired): the wait is not the task's time
-              "approvals ADD COLUMN resolved REAL DEFAULT 0"] {
-        let _ = db.execute(&format!("ALTER TABLE {c}"), []);
+              "approvals ADD COLUMN resolved REAL DEFAULT 0",
+              // set by a task holding private data: its runs hold that data too
+              "goals ADD COLUMN tainted INTEGER DEFAULT 0"] {
+        let mut w = c.split_whitespace();
+        let (table, column) = (w.next().unwrap_or(""), w.nth(2).unwrap_or(""));
+        let have: i64 = db.query_row("SELECT count(*) FROM pragma_table_info(?1) WHERE name=?2", params![table, column], |r| r.get(0))?;
+        if have == 0 { db.execute(&format!("ALTER TABLE {c}"), []).with_context(|| format!("database upgrade failed: {c}"))?; }
     }
-    let _ = db.execute("CREATE INDEX IF NOT EXISTS tasks_children ON tasks(parent) WHERE parent<>''", []);
+    db.execute("CREATE INDEX IF NOT EXISTS tasks_children ON tasks(parent) WHERE parent<>''", [])?;
+    Ok(())
 }
 
 static SQL_ERRORS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -93,13 +102,13 @@ impl Store {
         if let Some(p) = path.parent() { std::fs::create_dir_all(p)?; }
         let db = Connection::open(path)?;
         db.execute_batch(SCHEMA)?;
-        migrate(&db);
+        migrate(&db)?;
         Ok(Store { db: Mutex::new(db), broken_on_purpose: Default::default() })
     }
     pub fn memory() -> anyhow::Result<Self> {
         let db = Connection::open_in_memory()?;
         db.execute_batch(SCHEMA)?;
-        migrate(&db);
+        migrate(&db)?;
         Ok(Store { db: Mutex::new(db), broken_on_purpose: Default::default() })
     }
 
@@ -160,11 +169,19 @@ impl Store {
     #[allow(clippy::too_many_arguments)]
     pub fn add_task(&self, prompt: &str, source: &str, role: &str, proactive: bool,
                     allow_actions: bool, goal_id: &str, parent: &str, chat: &str, attachments: &str) -> Value {
+        self.add_task_marked(prompt, source, role, proactive, allow_actions, goal_id, parent, chat, attachments, false)
+    }
+    /// `add_task`, marked from the start as holding private data when `private_data` is set.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_task_marked(&self, prompt: &str, source: &str, role: &str, proactive: bool, allow_actions: bool,
+                           goal_id: &str, parent: &str, chat: &str, attachments: &str, private_data: bool) -> Value {
         let id = new_id("task");
         let t = now();
         // a mail turn starts out holding private data, and so does one with the human's files attached;
-        // a voice request was worded by another model
-        let private = ["mail", "voice"].contains(&source) || !matches!(attachments.trim(), "" | "[]");
+        // a voice request was worded by another model. An agent task with no running parent behind it
+        // cannot say what it carries, so it counts as private too.
+        let private = private_data || ["mail", "voice"].contains(&source) || !matches!(attachments.trim(), "" | "[]")
+            || (source == "agent" && parent.is_empty());
         self.exec("INSERT INTO tasks(id,created,updated,source,prompt,role,status,proactive,allow_actions,goal_id,parent,chat_id,attachments,tainted)
                    VALUES(?,?,?,?,?,?,'queued',?,?,?,?,?,?,?)",
                   params![id, t, t, source, prompt, role, proactive as i64, allow_actions as i64, goal_id, parent, chat, attachments, private as i64]);
@@ -235,17 +252,27 @@ impl Store {
     }
     /// End a task. One statement: a cancel that just slipped in stays a cancel, and two
     /// turns ending together cannot both take the last message of the day.
-    pub fn finish(&self, id: &str, status: &str, result: &str, speaks: Option<&Limits>) {
+    /// The result and the receipts go together: if the result cannot be saved (a full SD card),
+    /// the receipts stay, so a rerun after a restart still knows what this task already did.
+    pub fn finish(&self, id: &str, status: &str, result: &str, speaks: Option<&Limits>) -> bool {
+        let r = self.finish_tx(id, status, result, speaks);
+        if let Err(e) = &r { sql_failed(&e.to_string(), "finish task", self.broken_on_purpose.load(std::sync::atomic::Ordering::Relaxed)); }
+        r.is_ok()
+    }
+    fn finish_tx(&self, id: &str, status: &str, result: &str, speaks: Option<&Limits>) -> rusqlite::Result<()> {
         let l = speaks.unwrap_or(&Limits { quiet: false, urgent: false, daily: 0, day_start: 0.0 });
-        self.exec("UPDATE tasks SET status=CASE status WHEN 'cancelled' THEN status ELSE ?2 END, result=?3, updated=?4,
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        tx.execute("UPDATE tasks SET status=CASE status WHEN 'cancelled' THEN status ELSE ?2 END, result=?3, updated=?4,
               delivery=CASE WHEN NOT ?5 OR ?2<>'done' OR status='cancelled' THEN ''
                 WHEN ?6 THEN 'held'
                 WHEN ?7 AND (SELECT count(*) FROM tasks WHERE delivery='urgent' AND updated>=?9)<?10 THEN 'urgent'
                 WHEN (SELECT count(*) FROM tasks WHERE delivery='shown' AND updated>=?9)<?8 THEN 'shown'
                 ELSE 'held' END WHERE id=?1",
-            params![id, status, result, now(), speaks.is_some(), l.quiet, l.urgent, l.daily, l.day_start, MAX_URGENT]);
+            params![id, status, result, now(), speaks.is_some(), l.quiet, l.urgent, l.daily, l.day_start, MAX_URGENT])?;
         // a finished task never runs again; the audit log keeps what it did
-        self.exec("DELETE FROM receipts WHERE task_id=?", params![id]);
+        tx.execute("DELETE FROM receipts WHERE task_id=?", params![id])?;
+        tx.commit()
     }
     /// Deliver every held message as one, or nothing when there is none. `text` joins the rows.
     pub fn release_held(&self, text: impl Fn(&[(f64, String)]) -> String) -> rusqlite::Result<Option<Value>> {
@@ -321,5 +348,36 @@ impl Store {
             o.insert(r["key"].as_str().unwrap_or("").into(), r["value"].clone());
         }
         Value::Object(o)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn upgrades_run_twice_and_a_real_failure_stops_startup() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        migrate(&db).unwrap();
+        migrate(&db).unwrap();
+        // a table the upgrade cannot change (here: missing) is an error, not a silent skip
+        let empty = Connection::open_in_memory().unwrap();
+        assert!(migrate(&empty).unwrap_err().to_string().contains("database upgrade failed"));
+    }
+    #[test] fn a_result_that_cannot_be_saved_keeps_the_receipts() {
+        let s = Store::memory().unwrap();
+        let t = s.add_task("send the mail", "human", "", false, true, "", "", "main", "[]");
+        let id = t["id"].as_str().unwrap();
+        s.claim(None).unwrap();
+        s.receipt_start(id, 1, "k", "email", &json!({})).unwrap();
+        // the result write fails (as on a full disk); deleting would still work
+        s.exec("CREATE TRIGGER full BEFORE UPDATE OF result ON tasks BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END", params![]);
+        s.break_on_purpose();
+        assert!(!s.finish(id, "done", "sent", None));
+        let left = s.one("SELECT count(*) n FROM receipts WHERE task_id=?", params![id]).unwrap();
+        assert_eq!(left["n"], 1, "the receipt must survive so a rerun does not send twice");
+        assert_eq!(s.task(id).unwrap()["status"], "running");
+        s.exec("DROP TRIGGER full", params![]);
+        assert!(s.finish(id, "done", "sent", None));
+        assert_eq!(s.one("SELECT count(*) n FROM receipts WHERE task_id=?", params![id]).unwrap()["n"], 0);
     }
 }

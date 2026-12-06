@@ -62,13 +62,27 @@ const OFF: &[&str] = &["unshare", "-n", "--", "sh", "-c", "ip link set lo up 2>/
 const SEALED: &[&str] = &["unshare", "-n", "-m", "--", "sh", "-c",
     "ip link set lo up 2>/dev/null; for d in /run/user/*; do [ ! -d \"$d\" ] || mount -t tmpfs tmpfs \"$d\" || exit 126; done; mount --bind /dev/null /run/dbus/system_bus_socket 2>/dev/null || [ ! -e /run/dbus/system_bus_socket ] || exit 126; exec \"$@\"", "offline"];
 
-pub fn user_cmd_net(ctx: &Ctx, who: &str, program: &str, args: &[&str], net: Net) -> Command {
+pub fn user_cmd_net(ctx: &Ctx, who: &str, program: &str, args: &[&str], net: Net) -> Command { user_cmd_scoped(ctx, who, program, args, net, None) }
+
+/// The scope a task's shell command runs in: named after the task and how far it can reach,
+/// so everything it left behind can be stopped together (`stop_online_jobs`).
+pub fn job_scope(task: &str, net: Net) -> Option<String> {
+    let n = match net { Net::On => "on", Net::Off => "off", Net::Sealed => "sealed" };
+    scope_prefix(task).map(|t| format!("{t}-{n}-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]))
+}
+fn scope_prefix(task: &str) -> Option<String> {
+    let t: String = task.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(60).collect();
+    (!t.is_empty()).then(|| format!("pj-{t}"))
+}
+
+pub fn user_cmd_scoped(ctx: &Ctx, who: &str, program: &str, args: &[&str], net: Net, unit: Option<&str>) -> Command {
+    let unit_arg = unit.map(|u| format!("--unit={u}"));
     let boxed: &[&str] = match net { Net::On => &[], Net::Off => OFF, Net::Sealed => SEALED };
     let name = who_name(ctx, who);
     if !is_root() || name == "root" {
         let mut c = if is_root() && std::path::Path::new("/run/systemd/system").exists() {
             let mut c = Command::new("systemd-run");
-            c.args(["--scope", "--quiet", "--collect", "--slice=piagent-tools.slice", "--"]);
+            c.args(["--scope", "--quiet", "--collect", "--slice=piagent-tools.slice"]).args(&unit_arg).arg("--");
             c.args(boxed).arg(program);
             c
         } else { Command::new(program) };
@@ -87,7 +101,7 @@ pub fn user_cmd_net(ctx: &Ctx, who: &str, program: &str, args: &[&str], net: Net
     // even after setsid), so they can never act as the human on its APIs.
     let mut c = if std::path::Path::new("/run/systemd/system").exists() {
         let mut c = Command::new("systemd-run");
-        c.args(["--scope", "--quiet", "--collect", "--slice=piagent-tools.slice", "--"]);
+        c.args(["--scope", "--quiet", "--collect", "--slice=piagent-tools.slice"]).args(&unit_arg).arg("--");
         c.args(boxed).arg("setpriv");
         c
     } else { Command::new("setpriv") };
@@ -141,18 +155,27 @@ pub async fn run_simple(program: &str, args: &[&str]) -> String {
 
 // ------------------------------------------------------------- shell + jobs
 #[derive(Default)]
-pub struct JobState { pub out: String, pub code: Option<i32>, pub pid: u32, pub command: String, pub ended: Option<std::time::Instant> }
+pub struct JobState { pub out: String, pub code: Option<i32>, pub pid: u32, pub command: String, pub ended: Option<std::time::Instant>,
+                      /// the task that started it, and whether it can reach the internet
+                      pub task: String, pub net: Option<Net>,
+                      /// approved by the human, or started while the task already held private data: left running
+                      pub keep: bool }
 #[derive(Default, Clone)]
 pub struct Jobs(pub Arc<Mutex<HashMap<String, Arc<Mutex<JobState>>>>>);
 
 pub async fn shell(ctx: &Ctx, a: &Value) -> anyhow::Result<ToolOut> {
     let cmd = a["command"].as_str().context("command required")?;
     let who = a["run_as"].as_str().unwrap_or("agent");
-    let mut c = user_cmd_net(ctx, who, "bash", &["-lc", cmd], match a["_net"].as_str() { Some("off") => Net::Off, Some("sealed") => Net::Sealed, _ => Net::On });
+    let net = match a["_net"].as_str() { Some("off") => Net::Off, Some("sealed") => Net::Sealed, _ => Net::On };
+    let keep = a["_keep"] == true;
+    // a kept command's scope is labelled so the task's stop patterns never match it
+    let scope = job_scope(a["_task"].as_str().unwrap_or(""), if keep { Net::Sealed } else { net }).map(|s| if keep { s.replacen("-sealed-", "-ok-", 1) } else { s });
+    let mut c = user_cmd_scoped(ctx, who, "bash", &["-lc", cmd], net, scope.as_deref());
     if let Some(d) = a["cwd"].as_str() { c.current_dir(d); }
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = c.spawn().context("spawn bash")?;
-    let st = Arc::new(Mutex::new(JobState { pid: child.id().unwrap_or(0), command: cmd.into(), ..Default::default() }));
+    let st = Arc::new(Mutex::new(JobState { pid: child.id().unwrap_or(0), command: cmd.into(), task: a["_task"].as_str().unwrap_or("").into(),
+                                            net: Some(net), keep, ..Default::default() }));
     for pipe in [child.stdout.take().map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
                  child.stderr.take().map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Unpin + Send>)].into_iter().flatten() {
         let st = st.clone();
@@ -208,6 +231,51 @@ pub async fn shell(ctx: &Ctx, a: &Value) -> anyhow::Result<ToolOut> {
     std::mem::drop(waiter);
     let out = st.lock().unwrap().out.clone();
     Ok(ToolOut::ext(format!("still running after {yield_s}s; job id {id}. Output so far:\n{}", clip(&out))))
+}
+
+/// Stop the task's commands that can reach the internet: it now holds private data. Offline ones go too
+/// unless sealed (they still have the session bus, through which a program can be started online).
+/// On a booted device every process left in the task's scopes is stopped, also ones whose shell has
+/// already exited (`nohup ... &`); the job list catches the rest.
+pub fn stop_online_jobs(ctx: &Ctx, task: &str) -> usize {
+    if task.is_empty() { return 0; }
+    if let Some(t) = scope_prefix(task) {
+        if is_root() && std::path::Path::new("/run/systemd/system").exists() {
+            let _ = std::process::Command::new("systemctl").args(["kill", "--signal=SIGKILL", &format!("{t}-on-*.scope"), &format!("{t}-off-*.scope")])
+                .stdout(Stdio::null()).stderr(Stdio::null()).status();
+        }
+    }
+    let jobs = ctx.jobs.0.lock().unwrap();
+    let mut n = 0;
+    for j in jobs.values() {
+        let s = j.lock().unwrap();
+        // only one still running under our own unreaped child: its number cannot have been reused
+        if s.task == task && s.net != Some(Net::Sealed) && !s.keep && s.code.is_none() && s.pid > 0 {
+            kill_tree(s.pid as i32);
+            n += 1;
+        }
+    }
+    n
+}
+
+/// SIGKILL a process and everything it started (a shell's children are not in a group of their own).
+fn kill_tree(root: i32) {
+    let mut parent_of: Vec<(i32, i32)> = vec![];
+    for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Ok(pid) = e.file_name().to_string_lossy().parse::<i32>() else { continue };
+        // /proc/<pid>/stat: "pid (name) state ppid ...", and the name may hold spaces or parentheses
+        let stat = std::fs::read_to_string(e.path().join("stat")).unwrap_or_default();
+        if let Some(ppid) = stat.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().nth(1)).and_then(|x| x.parse().ok()) { parent_of.push((pid, ppid)); }
+    }
+    let mut doomed = vec![root];
+    let mut i = 0;
+    while i < doomed.len() {
+        let p = doomed[i];
+        doomed.extend(parent_of.iter().filter(|(_, pp)| *pp == p).map(|(c, _)| *c));
+        i += 1;
+    }
+    // stop the parent first so it cannot start more, then the rest
+    for pid in doomed { unsafe { libc::kill(pid, libc::SIGKILL); } }
 }
 
 pub async fn job(ctx: &Ctx, a: &Value) -> anyhow::Result<ToolOut> {
@@ -516,6 +584,35 @@ mod web_tests {
 #[cfg(test)]
 mod job_tests {
     use super::*;
+    #[tokio::test] async fn a_task_that_turns_private_loses_its_online_commands() {
+        let b = crate::broker::test_broker();
+        // one online and one offline background command of the task, and an online one of another task
+        let start = |task: &str, net: Option<&str>| {
+            let mut a = json!({"command": "sleep 30 & wait", "yield_s": 0, "_task": task, "run_as": "root"});
+            if let Some(n) = net { a["_net"] = json!(n); }
+            a
+        };
+        let job_id = |out: ToolOut| out.text.split("job id ").nth(1).unwrap().split('.').next().unwrap().to_string();
+        let online = job_id(shell(&b.ctx, &start("t1", None)).await.unwrap());
+        // offline still has the session bus, through which a program can be started online: it goes too
+        let offline = job_id(shell(&b.ctx, &start("t1", Some("off"))).await.unwrap());
+        let sealed = job_id(shell(&b.ctx, &start("t1", Some("sealed"))).await.unwrap());
+        // one the human approved (an apt install, say) is never killed halfway
+        let mut ok = start("t1", None);
+        ok["_keep"] = json!(true);
+        let approved = job_id(shell(&b.ctx, &ok).await.unwrap());
+        let other = job_id(shell(&b.ctx, &start("t2", None)).await.unwrap());
+        assert_eq!(stop_online_jobs(&b.ctx, "t1"), 2);
+        let running = |id: &str| b.ctx.jobs.0.lock().unwrap()[id].lock().unwrap().code.is_none();
+        for _ in 0..50 { if !running(&online) && !running(&offline) { break; } tokio::time::sleep(Duration::from_millis(50)).await; }
+        assert!(!running(&online) && !running(&offline), "the private task's unsealed commands are stopped");
+        assert!(running(&sealed), "a sealed command cannot reach out and keeps running");
+        assert!(running(&approved), "an approved command keeps running");
+        assert!(running(&other), "another task's command keeps running");
+        assert_eq!(job_scope("task_1/../x", Net::Off).unwrap().len(), "pj-task_1x-off-".len() + 8);
+        // tidy up the two still running
+        for j in [&sealed, &other, &approved] { let pid = b.ctx.jobs.0.lock().unwrap()[j.as_str()].lock().unwrap().pid; if pid > 0 { kill_tree(pid as i32); } }
+    }
     #[tokio::test] async fn a_finished_job_never_signals_whatever_process_has_its_number_now() {
         let b = crate::broker::test_broker();
         // a live process standing in for one that reused the finished job's number

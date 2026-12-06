@@ -837,7 +837,9 @@ impl Accounts {
                 let a = self.get(id)?;
                 let mut live = self.live_tools(id, &a).await?;
                 // only what the human saw in the preview: a tool that changed since then is left out, not accepted unseen
-                if let Some(seen) = p["hashes"].as_array() { live.retain(|t| seen.contains(&t["hash"])); }
+                // the list is required: without it every live tool would be accepted unseen
+                let seen = p["hashes"].as_array().context("hashes: the tools the human saw")?;
+                live.retain(|t| seen.contains(&t["hash"]));
                 self.set(id, |a| {
                     let old = a["tools"].clone();
                     if let Some(perm) = a["permissions"].as_object_mut() { perm.retain(|n, _| live.iter().any(|t| t["name"] == json!(n) && old.as_array().into_iter().flatten().any(|o| o["hash"] == t["hash"]))); }
@@ -1155,7 +1157,9 @@ mod tests {
         assert!(a.call(&args).await.unwrap_err().to_string().contains("nothing was done"));
         assert_eq!(f.lock().unwrap().calls, 0);
         assert!(a.risk(&args).is_err());
-        a.handle("account.review", &json!({"id": id})).await.unwrap();
+        assert!(a.handle("account.review", &json!({"id": id})).await.is_err(), "accepting needs the list the human saw");
+        let seen: Vec<Value> = a.handle("account.review_preview", &json!({"id": id})).await.unwrap().as_array().unwrap().iter().map(|t| t["hash"].clone()).collect();
+        a.handle("account.review", &json!({"id": id, "hashes": seen})).await.unwrap();
         assert_eq!(a.risk(&args).unwrap(), Risk::Danger); // and it must ask again
     }
 

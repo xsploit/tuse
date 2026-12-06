@@ -25,7 +25,8 @@ self.addEventListener('push', event => {
       actions: answers.map((title, index) => ({action: 'answer-' + index, title})),
       data: {url: message.url || '/', chat: typeof message.chat === 'string' ? message.chat : '', answers},
     });
-    if (watching) (await self.registration.getNotifications({tag: message.tag})).forEach(n => n.close());
+    // without a tag this would close every notification, approvals too
+    if (watching && message.tag) (await self.registration.getNotifications({tag: message.tag})).forEach(n => n.close());
   })());
 });
 

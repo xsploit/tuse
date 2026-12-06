@@ -198,7 +198,9 @@ impl Broker {
 
     fn messages(&self, p: &Value) -> Vec<Value> {
         let chat = if s(p, "chat").is_empty() { "main" } else { s(p, "chat") };
-        let before = p["before"].as_f64().unwrap_or(1e12);
+        let mut before = p["before"].as_f64().unwrap_or(1e12);
+        // `through`: messages up to and including this task
+        if let Some(t) = p["through"].as_str().and_then(|id| self.store.task(id)).and_then(|t| t["created"].as_f64()) { before = before.min(t + 1e-6); }
         // agent-initiated turns appear only when they finished with something to say
         let sql = format!("SELECT id,created,updated,source,prompt,status,result,reaction,attachments FROM tasks
             WHERE chat_id=?1 AND created<?2 AND source NOT IN ('triage','agent','job')
@@ -288,6 +290,11 @@ impl Broker {
             }
             "search" => {
                 if s(p, "query").trim().is_empty() { bail!("query is empty"); }
+                // past chats hold what other tasks read (mail, files): the task searching them now holds it too
+                if brain {
+                    if !self.running.lock().unwrap().contains(s(p, "task")) { bail!("history is searched only for a running task"); }
+                    self.taint(s(p, "task"), "history".into());
+                }
                 self.search(s(p, "query").trim())
             }
 
@@ -299,7 +306,15 @@ impl Broker {
                 json!(self.store.q("SELECT * FROM items WHERE kind=? ORDER BY created DESC LIMIT ?", params![kind, p["limit"].as_i64().unwrap_or(100).clamp(1, 500)])
                     .into_iter().map(|r| unpack(r, with_body)).collect::<Vec<_>>())
             }
-            "item.get" => self.item(id).context("no such item")?,
+            "item.get" => {
+                let it = self.item(id).context("no such item")?;
+                // a page about a person holds what the human told about them: the reading task holds it too
+                if brain && ["person", "file"].contains(&s(&it, "kind")) {
+                    if !self.running.lock().unwrap().contains(s(p, "task")) { bail!("this is read only for a running task"); }
+                    self.taint(s(p, "task"), s(&it, "kind").to_string());
+                }
+                it
+            }
             "item.add" => {
                 let kind = s(p, "kind");
                 if !KINDS.contains(&kind) || ["file", "day", "briefing"].contains(&kind) { bail!("cannot add kind {kind}"); }
@@ -987,6 +1002,11 @@ mod tests {
         let m = b.handle(&Caller::Brain, "chat.messages", json!({})).await.unwrap();
         assert_eq!(m.as_array().unwrap().len(), 1);
         assert_eq!(m[0]["prompt"], "main one");
+        // a queued turn sees the chat only up to itself
+        let later = b.handle(&pi(), "task.submit", json!({"prompt": "main two"})).await.unwrap();
+        let upto = |id: &Value| { let b = &b; let id = id.clone(); async move { b.handle(&Caller::Brain, "chat.messages", json!({"through": id})).await.unwrap() } };
+        assert_eq!(upto(&m[0]["id"]).await.as_array().unwrap().len(), 1);
+        assert_eq!(upto(&later["id"]).await.as_array().unwrap().len(), 2);
         assert_eq!(b.handle(&pi(), "chat.messages", json!({"chat": c["id"]})).await.unwrap()[0]["prompt"], "side one");
         assert!(b.handle(&pi(), "task.submit", json!({"prompt": "x", "chat": "nope"})).await.is_err());
         assert!(b.handle(&pi(), "chat.delete", json!({"id": "main"})).await.is_err());
@@ -1236,7 +1256,13 @@ mod tests {
         assert_eq!(b.apply_job("memory", &json!({"people": [{"name": "sara lee", "body": "Lives in Rome."}, {"name": "x"}]})).unwrap(), "1 saved");
         let l = b.handle(&Caller::Brain, "item.list", json!({"kind": "person"})).await.unwrap();
         assert_eq!((l.as_array().unwrap().len(), &l[0]["title"], &l[0]["data"]["relation"], l[0].get("body")), (1, &json!("Sara Lee"), &json!("sister"), None));
-        assert_eq!(b.handle(&Caller::Brain, "item.get", json!({"id": l[0]["id"]})).await.unwrap()["body"], "Lives in Rome.");
+        // a person's page is read for a running task, and that task now holds what it says
+        assert!(b.handle(&Caller::Brain, "item.get", json!({"id": l[0]["id"]})).await.is_err());
+        // (a scheduled task, so the human has not spoken today: the day log below depends on that)
+        let t = b.submit("what does Sara do", "goal", "", true, false, "", "");
+        b.handle(&Caller::Brain, "task.claim", json!({"wait_s": 0})).await.unwrap();
+        assert_eq!(b.handle(&Caller::Brain, "item.get", json!({"id": l[0]["id"], "task": t["id"]})).await.unwrap()["body"], "Lives in Rome.");
+        assert_eq!(b.store.task(t["id"].as_str().unwrap()).unwrap()["tainted"], 1);
         let h = b.handle(&pi(), "memory.history", json!({})).await.unwrap();
         assert!(s(&h[0], "data").contains("person:Sara Lee") && s(&h[0], "data").contains("Oslo"));
         // the agent cannot write them, and a deleted person stays deleted until the human adds them

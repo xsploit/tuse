@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data:; manifest-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' wss://*.livekit.cloud https://*.livekit.cloud; frame-src 'self'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data: blob:; manifest-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' wss://*.livekit.cloud https://*.livekit.cloud; frame-src 'self'; base-uri 'none'; form-action 'none'">
 <link rel="icon" href="/icon-192.png">
 <link rel="manifest" href="/manifest.webmanifest">
 <meta name="theme-color" content="#111113">
@@ -169,7 +169,7 @@ main:not(.chat) .content{max-width:680px} main:not(.chat) header{width:100%;max-
 .toast{position:fixed;left:50%;bottom:calc(110px + env(safe-area-inset-bottom));transform:translateX(-50%);z-index:7;padding:10px 16px;border-radius:999px;background:var(--surface-3);color:var(--text);font-size:.95rem;box-shadow:0 6px 20px #0008}
 .msg-actions{position:absolute;bottom:4px;right:-100px;display:flex;gap:2px;opacity:0;transition:opacity .12s}
 .bubble.user .msg-actions{right:auto;left:-72px}
-.bubble:hover .msg-actions,.bubble:focus-within .msg-actions{opacity:1} @media (pointer: coarse){.msg-actions{display:none}}
+.bubble:hover .msg-actions,.bubble:focus-within .msg-actions{opacity:1} @media (pointer: coarse){.msg-actions{display:none} .bubble{-webkit-user-select:none;user-select:none}}
 .msg-act{width:30px;height:30px;min-height:0;padding:0;border-radius:50%;background:transparent;border:0;color:var(--muted);font-size:17px;line-height:1;display:grid;place-items:center}
 .msg-act:hover,.msg-act:focus-visible{background:var(--surface-2);color:var(--text)}
 .msg-menu.pill{border-radius:999px;padding:4px 6px} .msg-menu.pill .react-tray{border:0;margin:0;padding:0;flex-wrap:nowrap}
@@ -410,9 +410,12 @@ function renderResult(target, result) {
 
 
 
+// a dropped phone connection can leave a request hanging for minutes: give up, so Send works again
+const slowMethods = new Set(['file.put', 'voice.transcribe', 'data.export', 'hook.test']);
 async function rpc(method, params = {}) {
+  const wait = slowMethods.has(method) ? 600000 : 60000;
   const response = await fetch('/api/rpc', {
-    method: 'POST', cache: 'no-store',
+    method: 'POST', cache: 'no-store', signal: AbortSignal.timeout?.(wait),
     headers: {'Content-Type': 'application/json', Authorization: 'Bearer ' + state.token},
     body: JSON.stringify({method, params})
   });
@@ -734,6 +737,8 @@ function refreshPage() {
   const content = el('div', 'content');
   content.id = 'content';
   $('content').replaceWith(content);
+  // watch only the page on screen, not every old one
+  growth.disconnect();
   growth.observe(content);
   return ({Search: drawSearch, Feed: drawFeed, Ideas: drawIdeas, Goals: drawGoals,
     Library: drawLibrary, Settings: drawSettings})[state.page](content);
@@ -748,13 +753,16 @@ async function loadChat() {
   const [messages, approvals, requests, drafts] = settle;
   const target = $('content');
   const page = $('page');
-  const nearEnd = state.stuck || page.scrollHeight - page.scrollTop - page.clientHeight < 100;
+  // only at the newest message, by the same 40px the scroll handler uses: scrolled up a little stays put
+  const nearEnd = state.stuck || awayFromEnd() < 40;
   const secureCards = new Map([...target.querySelectorAll('[data-secret-request]')].map(node => [node.dataset.secretRequest, node]));
   const open = new Set([...target.querySelectorAll('details[open][data-key]')].map(node => node.dataset.key));
   // a message that looks the same as before keeps its element: no flicker, photos are not redrawn
   const before = new Map([...target.querySelectorAll(':scope > article.turn[id]')].map(node => [node.id, node]));
   const look = node => node.outerHTML.replace(/ src="[^"]*"/g, '');
   const keep = node => { const old = before.get(node.id); return old && look(old) === look(node) ? old : node; };
+  // a load that failed (network blip) keeps what is on screen; the next update tries again
+  if (messages.status !== 'fulfilled' && before.size) return;
   target.replaceChildren();
   state.chatWorking = null;
   if (approvals.status === 'fulfilled') {
@@ -996,11 +1004,13 @@ function attachMenu(bubble, item) {
   bar.append(more);
   bubble.append(bar);
   // a long press does the same on a phone
-  let timer = null, opened = false;
+  let timer = null, opened = false, startX = 0, startY = 0;
   bubble.addEventListener('touchstart', event => {
     clearTimeout(timer);
     timer = null;
     opened = false;
+    startX = event.touches[0].clientX;
+    startY = event.touches[0].clientY;
     // a second finger is a pinch or a scroll, not a long press
     if (event.touches.length > 1 || event.target.closest('button,a,input,textarea')) return;
     timer = setTimeout(() => {
@@ -1008,11 +1018,18 @@ function attachMenu(bubble, item) {
       if (!bubble.isConnected) return;
       opened = true;
       navigator.vibrate?.(10);
+      getSelection()?.removeAllRanges();
       messageMenu(bubble, item, 'both');
     }, 480);
   }, {passive:true});
   bubble.style.webkitTouchCallout = 'none';
-  for (const stop of ['touchmove', 'touchcancel']) bubble.addEventListener(stop, () => { clearTimeout(timer); timer = null; }, {passive:true});
+  // a thumb wobbles a few pixels while it holds still: only a real move (a scroll) cancels
+  bubble.addEventListener('touchmove', event => {
+    const touch = event.touches[0];
+    if (touch && Math.hypot(touch.clientX - startX, touch.clientY - startY) < 10) return;
+    clearTimeout(timer); timer = null;
+  }, {passive:true});
+  bubble.addEventListener('touchcancel', () => { clearTimeout(timer); timer = null; }, {passive:true});
   bubble.addEventListener('touchend', () => {
     clearTimeout(timer);
     timer = null;
@@ -1854,9 +1871,10 @@ async function deviceSignIn(request) {
   const status = el('p', 'small muted', 'Waiting for you to enter the code…');
   dialog('Sign in with ChatGPT', el('p', 'copy', 'Open the page, sign in with your ChatGPT account and enter this code:'), code, open, first, status);
   const until = Date.now() + 15 * 60 * 1000;
-  while ($('dialog').open && Date.now() < until) {
+  // status.isConnected: this dialog, not another one opened since
+  while (status.isConnected && Date.now() < until) {
     await new Promise(done => setTimeout(done, Math.max(5, start.interval || 5) * 1000));
-    if (!$('dialog').open) return;
+    if (!status.isConnected) return;
     const result = await rpc('account.device_poll', {id:start.id}).catch(error => ({error}));
     if (result.error) { status.textContent = 'Not connected: ' + (result.error.message || result.error); return; }
     if (result.connected) { $('dialog').close(); return refreshPage(); }
@@ -1887,9 +1905,9 @@ async function appSignIn(preset, request, another = false) {
   dialog('Connect ' + preset.title, step, say, open, code, status);
   let shown = start.step;
   const until = Date.now() + 15 * 60 * 1000;
-  while ($('dialog').open && Date.now() < until) {
+  while (status.isConnected && Date.now() < until) {
     await new Promise(done => setTimeout(done, 3000));
-    if (!$('dialog').open) return;
+    if (!status.isConnected) return;
     const result = await rpc('account.app_poll', {id:start.id}).catch(error => ({error}));
     if (result.error) { status.textContent = 'Not connected: ' + (result.error.message || result.error); return; }
     if (result.connected) { $('dialog').close(); return refreshPage(); }
@@ -2281,11 +2299,17 @@ async function sendNotificationAnswer() {
     // a send already under way would make this one a no-op: wait for it rather than lose the answer
     for (let i = 0; i < 40 && (state.busy || state.uploads); i++) await new Promise(resolve => setTimeout(resolve, 250));
     if (state.busy || state.uploads) return;
+    const saved = await kept.clone().text();
     await box.delete('/answer');
-    const {chat, say, at} = await kept.json();
+    const {chat, say, at} = JSON.parse(saved);
     if (typeof say !== 'string' || !say.trim() || !(Date.now() - at < 120000) || !/^[\w-]{1,80}$/.test(chat)) return;
     if (state.page !== 'Chat' || state.chat !== chat) switchChat(chat);
-    await submit(say.slice(0, 200), []);
+    try { await submit(say.slice(0, 200), []); }
+    catch (error) {
+      // not sent (no signal yet): keep it for the next try and say so
+      await box.put('/answer', new Response(saved)).catch(() => {});
+      notice($('composer'), error);
+    }
   } catch { /* nothing kept, or storage unavailable */ }
 }
 /** A tapped notification names a chat to open. */
@@ -2925,14 +2949,24 @@ async function recordVoice() {
     throw new Error('Add a Fish Audio key under Settings > Voice to record voice messages.');
   }
   if ($('recorder')) return;
+  // the words go to the chat you started recording in, even if you switch meanwhile
+  const chat = state.chat;
   const stream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true, noiseSuppression:true, autoGainControl:true}});
-  const type = ['audio/webm;codecs=opus', 'audio/mp4', 'audio/ogg;codecs=opus'].find(kind => MediaRecorder.isTypeSupported(kind));
-  const recorder = new MediaRecorder(stream, type ? {mimeType:type, audioBitsPerSecond:32000} : undefined);
+  let recorder, context, meter;
+  try {
+    const type = ['audio/webm;codecs=opus', 'audio/mp4', 'audio/ogg;codecs=opus'].find(kind => MediaRecorder.isTypeSupported(kind));
+    recorder = new MediaRecorder(stream, type ? {mimeType:type, audioBitsPerSecond:32000} : undefined);
+    context = new AudioContext();
+    meter = context.createAnalyser();
+    context.createMediaStreamSource(stream).connect(meter);
+  } catch (error) {
+    // the microphone must not stay on when recording cannot start
+    stream.getTracks().forEach(track => track.stop());
+    context?.close().catch(() => {});
+    throw error;
+  }
   const parts = [];
   recorder.ondataavailable = event => { if (event.data.size) parts.push(event.data); };
-  const context = new AudioContext();
-  const meter = context.createAnalyser();
-  context.createMediaStreamSource(stream).connect(meter);
   const samples = new Float32Array(meter.fftSize);
   const bar = el('div');
   bar.id = 'recorder';
@@ -2972,7 +3006,8 @@ async function recordVoice() {
     bar.querySelectorAll('button').forEach(node => { node.disabled = true; });
     clock.textContent = '…';
     try {
-      await new Promise(done => { recorder.onstop = done; recorder.stop(); });
+      // the phone may have stopped it already (a call came in): keep what was recorded
+      if (recorder.state !== 'inactive') await new Promise(done => { recorder.onstop = done; recorder.stop(); });
       const blob = new Blob(parts, {type:recorder.mimeType});
       const data = await new Promise((resolve, reject) => {
         const reader = new FileReader();
@@ -2981,14 +3016,21 @@ async function recordVoice() {
         reader.readAsDataURL(blob);
       });
       const {text} = await rpc('voice.transcribe', {data, mime:blob.type});
+      close();
+      if (chat !== state.chat) {
+        // you moved to another chat: the words wait in the draft of the one you recorded in
+        const saved = state.drafts.get(chat) || {text:'', attachments:[]};
+        state.drafts.set(chat, {...saved, text:[saved.text, text].filter(Boolean).join(' ')});
+        notice($('composer'), new Error('Your voice message is in the draft of the chat you recorded it in.'));
+        return;
+      }
       const message = $('message');
       message.value = [message.value, text].filter(Boolean).join(' ');
-      close();
       if (send) await submitDraft();
       else message.focus();
     } catch (error) { close(); notice($('composer'), error); }
   };
-  const cancel = () => { if (!ended) { ended = true; recorder.stop(); close(); } };
+  const cancel = () => { if (!ended) { ended = true; if (recorder.state !== 'inactive') recorder.stop(); close(); } };
   const keys = event => {
     if (event.key === 'Escape') { event.preventDefault(); cancel(); }
     if (event.key === 'Enter' && !event.target.closest?.('#recorder')) { event.preventDefault(); event.stopPropagation(); finish(true); }
@@ -3216,8 +3258,10 @@ async function loadPins() {
 async function loadClock() {
   try { const s = await rpc('status'); if (Number.isFinite(s?.utc_offset_s)) state.utcOffset = s.utc_offset_s; } catch {}
 }
-function refreshLive() {
-  return Promise.all([loadClock().then(refreshPage), refreshPanel(), loadPins()]);
+function refreshLive(reconnected) {
+  // coming back online does not redraw a page you may be typing in
+  const redraw = reconnected && ['Search', 'Settings'].includes(state.page) ? loadClock() : loadClock().then(refreshPage);
+  return Promise.all([redraw, refreshPanel(), loadPins()]);
 }
 function handleEvent(entry) {
   const id = entry.id || entry.task_id;
@@ -3291,7 +3335,7 @@ function connect() {
     state.connected = true;
     state.retry = 1000;
     drawProfileHead();
-    refreshLive();
+    refreshLive(true);
     if (state.call?.id) {
       const id = state.call.id;
       rpc('task.get', {id}).then(receipt => finishCallTurn(receipt.task)).catch(error => {
@@ -3309,11 +3353,22 @@ function connect() {
     state.connected = false;
     drawProfileHead();
     rpc('status').catch(() => {});
-    setTimeout(connect, state.retry);
+    clearTimeout(state.retryTimer);
+    state.retryTimer = setTimeout(connect, state.retry);
     state.retry = Math.min(state.retry * 2, 30000);
   };
 }
 function bind() {
+  // back on the network or back in the app: reconnect now instead of waiting out the backoff
+  const reconnectNow = () => {
+    if (state.connected || !state.token || document.visibilityState !== 'visible') return;
+    clearTimeout(state.retryTimer);
+    state.stream?.close();
+    state.retry = 1000;
+    connect();
+  };
+  addEventListener('online', reconnectNow);
+  document.addEventListener('visibilitychange', reconnectNow);
   for (const name of ['Chat','Search','Feed','Ideas','Goals','Library','Settings']) {
     const control = iconButton(name, () => selectPage(name));
     control.dataset.page = name;

@@ -98,7 +98,7 @@ async fn openai(http: &reqwest::Client, t: &Target, messages: &[Value], tools: &
     let v: Value = r.json().await.unwrap_or(json!({}));
     if !status.is_success() { bail!("{} {}: {}", t.provider, status, v["error"].to_string().chars().take(600).collect::<String>()); }
     let mut msg = v["choices"][0]["message"].clone();
-    if msg.is_null() { bail!("no message in response: {}", v.to_string().chars().take(400).collect::<String>()); }
+    if !msg.is_object() { bail!("no message in response: {}", v.to_string().chars().take(400).collect::<String>()); }
     msg["role"] = json!("assistant");
     Ok(json!({"message": msg, "usage": v["usage"], "model": t.model}))
 }
@@ -323,6 +323,15 @@ async fn responses(http: &reqwest::Client, t: &Target, messages: &[Value], tools
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test] async fn a_malformed_reply_is_an_error_not_a_crash() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let app = axum::Router::new().route("/chat/completions", axum::routing::post(|| async { axum::Json(json!({"choices": [{"message": "oops"}]})) }));
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let t = Target { provider: "local".into(), kind: "openai".into(), base, key: String::new(), model: "m".into(), account: String::new(), speed: String::new() };
+        let e = openai(&reqwest::Client::new(), &t, &[json!({"role": "user", "content": "hi"})], &[], None).await.unwrap_err();
+        assert!(e.to_string().contains("no message in response"), "{e}");
+    }
     #[test] fn ids() { assert_eq!(anthropic_id("anthropic/claude-opus-5.5"), "claude-opus-5-5"); assert_eq!(anthropic_id("anthropic/claude-fable-5.2"), "claude-fable-5-2"); }
     #[test] fn translate() {
         let m = vec![json!({"role": "system", "content": "sys"}), json!({"role": "user", "content": "hi"}),

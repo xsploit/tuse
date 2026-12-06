@@ -3,6 +3,7 @@ wlrctl
 wtype
 wl-clipboard
 libnotify-bin
+libglib2.0-bin
 inotify-tools
 at-spi2-core
 python3-gi
