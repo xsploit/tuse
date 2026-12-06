@@ -14,7 +14,8 @@ def at_end(page):
         if page.locator('#page').evaluate('(node) => node.scrollHeight - node.scrollTop - node.clientHeight') < 40:
             return
         page.wait_for_timeout(100)
-    raise AssertionError('chat did not reach its newest message')
+    away = page.locator('#page').evaluate('(node) => [node.scrollHeight, node.scrollTop, node.clientHeight]')
+    raise AssertionError(f'chat did not reach its newest message (height, top, view: {away})')
 with sync_playwright() as pw:
     browser = pw.chromium.launch(channel='msedge', headless=True, args=['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream'])
     for width, height in [(390,844),(1440,900)]:

@@ -247,6 +247,15 @@ impl Accounts {
         let id = self.all.lock().unwrap().iter().find(|(_, a)| a["kind"] == "chatgpt").map(|(k, _)| k.clone());
         self.token(&id.context("nobody signed in with ChatGPT yet (Settings > Accounts)")?, false).await
     }
+    /// A fresh ChatGPT token now, whatever our clock says: for when ChatGPT turned the current one away
+    /// (it can end a sign-in early, and some sign-ins never say when they expire).
+    /// `rejected` is the token ChatGPT turned away: if another call already renewed it, that newer one is used.
+    pub async fn chatgpt_token_renewed(&self, rejected: &str) -> anyhow::Result<String> {
+        let id = self.all.lock().unwrap().iter().find(|(_, a)| a["kind"] == "chatgpt").map(|(k, _)| k.clone());
+        let id = id.context("nobody signed in with ChatGPT yet (Settings > Accounts)")?;
+        if s(&self.get(&id)?, "refresh").is_empty() { bail!("this ChatGPT sign-in cannot be renewed; sign in again in Settings > Accounts"); }
+        self.renew(&id, rejected).await
+    }
     #[cfg(test)] pub fn test_add(&self, id: &str, a: Value) { self.all.lock().unwrap().insert(id.into(), a); }
     #[cfg(test)] pub fn test_add_chatgpt(&self) { self.all.lock().unwrap().insert("c".into(), json!({"kind": "chatgpt"})); }
     /// For a plan signed in by code: ChatGPT's Codex endpoint and the account to bill.
@@ -394,9 +403,13 @@ impl Accounts {
     async fn token(&self, id: &str, force: bool) -> anyhow::Result<String> {
         let before = self.get(id)?;
         if !force && (before["expires"].as_f64().unwrap_or(0.0) == 0.0 || before["expires"].as_f64() > Some(now() + 60.0)) { return Ok(s(&before, "access").into()); }
+        self.renew(id, s(&before, "access")).await
+    }
+    /// Swap `old` for a new token, unless someone else already did (then theirs is returned).
+    async fn renew(&self, id: &str, old: &str) -> anyhow::Result<String> {
         let _one = self.refreshing.lock().await;
         let a = self.get(id)?;
-        if s(&a, "access") != s(&before, "access") { return Ok(s(&a, "access").into()); } // someone else just refreshed it
+        if s(&a, "access") != old { return Ok(s(&a, "access").into()); } // someone else just refreshed it
         if s(&a, "refresh").is_empty() { let _ = self.set(id, |a| a["status"] = json!("reconnect")); bail!("the sign-in expired; the human must reconnect this account"); }
         let mut form = vec![("grant_type", "refresh_token".to_string()), ("refresh_token", s(&a, "refresh").into())];
         if !s(&a, "resource").is_empty() { form.push(("resource", s(&a, "resource").into())); }
@@ -1119,6 +1132,19 @@ mod tests {
         assert!(!shown.contains("token-number") && !shown.contains("refresh-secret"));
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&a.path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[tokio::test] async fn a_chatgpt_sign_in_turned_away_early_is_renewed() {
+        let ((f, base), a) = (fake().await, accounts());
+        // ChatGPT ended this token although our clock (or a sign-in that never said) thinks it is still good
+        a.test_add("c", json!({"kind": "chatgpt", "access": "ended-early", "refresh": "refresh-secret", "expires": 0.0,
+            "client_id": "me", "token_url": format!("{base}/token")}));
+        assert_eq!(a.chatgpt_token().await.unwrap(), "ended-early", "the clock alone does not renew it");
+        assert_eq!(a.chatgpt_token_renewed("ended-early").await.unwrap(), "token-number-1");
+        assert_eq!((f.lock().unwrap().refreshes, a.chatgpt_token().await.unwrap()), (1, "token-number-1".to_string()));
+        // a second call that was turned away with the same old token uses the new one: no second renewal
+        assert_eq!(a.chatgpt_token_renewed("ended-early").await.unwrap(), "token-number-1");
+        assert_eq!(f.lock().unwrap().refreshes, 1);
     }
 
     #[tokio::test] async fn a_changed_tool_is_blocked_until_reviewed() {

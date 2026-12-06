@@ -797,7 +797,7 @@ function toEnd(smooth = false) {
   state.gliding = smooth;
   clearTimeout(state.glideTimer);
   // in case the browser never says the glide ended
-  if (smooth) state.glideTimer = setTimeout(() => { state.gliding = false; }, 1000);
+  if (smooth) state.glideTimer = setTimeout(() => { if (state.gliding) toEnd(); }, 1000);
   if (smooth) page.scrollTo({top:page.scrollHeight, behavior:'smooth'}); else page.scrollTop = page.scrollHeight;
   drawToEnd();
 }
@@ -1239,7 +1239,11 @@ function fileData(file) {
 }
 // photos on screen: one blob address per file, the newest 60 kept. Short addresses keep redraws cheap, and a photo
 // is fetched only once its card is really on the page (a redraw that reuses the old card never fetches it again).
-const imageUrls = new Map(), imageReady = new Map(), imageFailed = new Set();
+// A photo that failed (a moment without signal) is tried again after a while, not shown as a plain file for good.
+const imageUrls = new Map(), imageReady = new Map(), imageFailed = new Map();
+const failedLately = id => Date.now() - (imageFailed.get(id) || 0) < 30000;
+// a dropped address is let go a minute later, so a photo still loading or on screen is not cut off
+const letGo = url => setTimeout(() => URL.revokeObjectURL(url), 60000);
 function imageUrl(file) {
   let value = imageUrls.get(file.id);
   if (value) { imageUrls.delete(file.id); imageUrls.set(file.id, value); return value; }
@@ -1247,21 +1251,23 @@ function imageUrl(file) {
     const text = atob(got.data), bytes = new Uint8Array(text.length);
     for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
     const url = URL.createObjectURL(new Blob([bytes], {type:file.mime || got.mime || 'application/octet-stream'}));
-    imageReady.set(file.id, url);
+    // dropped from the newest 60 while it loaded: used this once, then let go
+    if (imageUrls.get(file.id) === value) imageReady.set(file.id, url); else letGo(url);
+    imageFailed.delete(file.id);
     return url;
-  }).catch(error => { imageUrls.delete(file.id); imageFailed.add(file.id); throw error; });
+  }).catch(error => { if (imageUrls.get(file.id) === value) imageUrls.delete(file.id); imageFailed.set(file.id, Date.now()); throw error; });
   imageUrls.set(file.id, value);
   while (imageUrls.size > 60) {
     const old = imageUrls.keys().next().value;
     imageUrls.delete(old);
-    if (imageReady.has(old)) { URL.revokeObjectURL(imageReady.get(old)); imageReady.delete(old); }
+    if (imageReady.has(old)) { letGo(imageReady.get(old)); imageReady.delete(old); }
   }
   return value;
 }
 /** Loads the photo once the card is on the page; a card thrown away unshown never fetches. */
 function showImage(img, file, box, tries = 0) {
   if (!img.isConnected) {
-    if (tries < 30) requestAnimationFrame(() => showImage(img, file, box, tries + 1));
+    if (tries < 40) setTimeout(() => showImage(img, file, box, tries + 1), tries < 10 ? 16 : 250);
     return;
   }
   imageUrl(file).then(url => { img.src = url; }).catch(() => box.classList.remove('file-image'));
@@ -1289,7 +1295,7 @@ function fileCard(file, remove) {
   open.type = 'button';
   open.setAttribute('aria-label', 'Download ' + file.name);
   const [label, color] = fileKind(file);
-  const image = /^image\/(png|jpeg|gif|webp|avif)$/.test(String(file.mime || '')) && !(Number(file.size) > 8 << 20) && !imageFailed.has(file.id);
+  const image = /^image\/(png|jpeg|gif|webp|avif)$/.test(String(file.mime || '')) && !(Number(file.size) > 8 << 20) && !failedLately(file.id);
   open.onclick = () => (image ? viewImage(file) : saveFile(file)).catch(error => notice(box, error));
   if (image) open.setAttribute('aria-label', 'View ' + file.name);
   if (image) {
@@ -1297,7 +1303,8 @@ function fileCard(file, remove) {
     const img = el('img');
     img.alt = file.name;
     open.append(img);
-    if (imageReady.has(file.id)) img.src = imageReady.get(file.id); else showImage(img, file, box);
+    // a photo already here is shown at once (and counts as recently used); others load once on the page
+    if (imageReady.has(file.id)) { imageUrl(file); img.src = imageReady.get(file.id); } else showImage(img, file, box);
   }
   const badge = el('span', 'file-badge', label);
   badge.style.background = color;

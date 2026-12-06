@@ -52,6 +52,12 @@ pub fn resolve(cfg: &Config, keys: &HashMap<String, String>, role: &str, chosen:
     bail!("fallback loop for role {role}")
 }
 
+/// ChatGPT turned the plan's sign-in away (an expired or ended token): worth renewing it and trying once more.
+pub fn sign_in_expired(t: &Target, e: &anyhow::Error) -> bool {
+    let text = format!("{e:#}");
+    ["chatgpt", "codex"].contains(&t.kind.as_str()) && (text.starts_with("ChatGPT 401") || text.starts_with(&format!("{} 401", t.provider)))
+}
+
 pub async fn chat(http: &reqwest::Client, t: &Target, messages: &[Value], tools: &[Value], effort: Option<&str>) -> anyhow::Result<Value> {
     match t.kind.as_str() {
         "chatgpt" | "codex" => responses(http, t, messages, tools, effort).await,
@@ -364,6 +370,14 @@ mod tests {
         assert_eq!(o.len(), 3);
         assert_eq!(o[0]["content"], "persona and rules\n\nNow: 9:41 AM");
         assert!(o[2].get("_anthropic_for").is_none());
+    }
+    #[test] fn a_turned_away_plan_sign_in_is_spotted() {
+        let t = |kind: &str| Target { provider: "chatgpt".into(), kind: kind.into(), base: String::new(), key: String::new(), model: "m".into(), account: String::new(), speed: String::new() };
+        assert!(sign_in_expired(&t("codex"), &anyhow::anyhow!("ChatGPT 401: token_expired")));
+        assert!(sign_in_expired(&t("chatgpt"), &anyhow::anyhow!("chatgpt 401 Unauthorized: {{}}")));
+        assert!(!sign_in_expired(&t("codex"), &anyhow::anyhow!("ChatGPT 429: slow down")));
+        assert!(!sign_in_expired(&t("codex"), &anyhow::anyhow!("ChatGPT 400: at most 401 items")), "only the status counts");
+        assert!(!sign_in_expired(&t("openai"), &anyhow::anyhow!("openai 401 Unauthorized: bad key")), "an API key is not renewed");
     }
     #[test] fn role_fallback() {
         let cfg = Config::from_str("").unwrap();

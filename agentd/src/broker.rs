@@ -302,9 +302,12 @@ impl Broker {
         let risk = if name == "connector" {
             match if self.is_account(&args) { self.accounts.risk(&args) } else { crate::connectors::risk(&args, &|k| self.setting(k)) } {
                 // an app's, a tool server's or a token connector's reading action can carry what the task already
-                // read (mail, files) to another company: once the task touched private data, even allowed actions ask
-                Ok(crate::policy::Risk::Read | crate::policy::Risk::Act) if (!self.is_account(&args) || self.accounts.is_third_party(args["service"].as_str().unwrap_or("")))
+                // read (mail, files) to another company: once the task touched private data, even allowed reading actions ask
+                Ok(crate::policy::Risk::Read) if (!self.is_account(&args) || self.accounts.is_third_party(args["service"].as_str().unwrap_or("")))
                     && self.carries_other_data(task_id, args["service"].as_str().unwrap_or("")) => crate::policy::Risk::Danger,
+                // and an allowed action that sends something asks on any account, your own mail included:
+                // what came from somewhere else (a file, another inbox) should not leave unasked
+                Ok(crate::policy::Risk::Act) if self.carries_other_data(task_id, args["service"].as_str().unwrap_or("")) => crate::policy::Risk::Danger,
                 Ok(r) => r,
                 Err(e) => return Ok((args, t, Verdict { decision: Decision::Block, risk: crate::policy::Risk::Danger, reason: format!("{e:#}"), key: String::new() })),
             }
@@ -463,7 +466,8 @@ impl Broker {
         let (ok, out) = match res { Ok(o) => (true, o), Err(e) => (false, ToolOut::text(format!("ERROR: {e:#}"))) };
         // the service may have acted although the call failed: a restart must not repeat it blindly
         let unknown = !ok && out.text.contains("UNKNOWN");
-        if tools::sys::taints(name, &real) {
+        // (not for a task cancelled while this ran: its marks were cleared and must not come back for good)
+        if tools::sys::taints(name, &real) && (*caller != Caller::Brain || self.running.lock().unwrap().contains(task_id)) {
             let source = if name == "connector" { args["service"].as_str().unwrap_or("*").to_string() } else { "*".to_string() };
             self.taint(task_id, source);
         }
@@ -521,6 +525,20 @@ impl Broker {
         });
     }
 
+    /// One model call; when ChatGPT turns the plan's sign-in away, it is renewed and the call tried once more.
+    async fn chat_renewing(&self, mut t: crate::llm::Target, msgs: &[Value], tools: &[Value], effort: Option<&str>) -> anyhow::Result<Value> {
+        match crate::llm::chat(&self.ctx.http, &t, msgs, tools, effort).await {
+            Err(e) if crate::llm::sign_in_expired(&t, &e) => {
+                let fresh = self.accounts.chatgpt_token_renewed(&t.key).await.with_context(|| format!("{e:#}; renewing the ChatGPT sign-in failed"))?;
+                // the same token again means renewing cannot help: the first answer stands
+                if fresh == t.key { return Err(e); }
+                t.key = fresh;
+                crate::llm::chat(&self.ctx.http, &t, msgs, tools, effort).await
+            }
+            r => r,
+        }
+    }
+
     pub async fn llm_chat(&self, p: &Value) -> anyhow::Result<Value> {
         let mut role = p["role"].as_str().unwrap_or("operator").to_string();
         let msgs = p["messages"].as_array().cloned().unwrap_or_default();
@@ -537,7 +555,7 @@ impl Broker {
             tried.push(role.clone());
             if let Some(model) = self.smart_model(&role) {
                 let r = match self.plan_target(&model).await {
-                    Ok(t) => crate::llm::chat(&self.ctx.http, &t, &msgs, &tools, p["effort"].as_str()).await,
+                    Ok(t) => self.chat_renewing(t, &msgs, &tools, p["effort"].as_str()).await,
                     Err(e) => Err(e),
                 };
                 match r { Ok(r) => break r, Err(e) => self.smart_refused(&format!("{e:#}")) }
@@ -545,7 +563,7 @@ impl Broker {
             // the human's thinking level for this role, unless the call asks for its own
             let effort = p["effort"].as_str().map(String::from).or_else(|| self.role_effort(&role));
             let attempt = match self.target(&role).await {
-                Ok(mut t) => { t.speed = self.role_speed(&role); crate::llm::chat(&self.ctx.http, &t, &msgs, &tools, effort.as_deref()).await }
+                Ok(mut t) => { t.speed = self.role_speed(&role); self.chat_renewing(t, &msgs, &tools, effort.as_deref()).await }
                 Err(e) => Err(e),
             };
             match attempt {
@@ -1242,6 +1260,10 @@ Checked the page at 9."] { assert!(nothing(quiet), "{quiet:?}"); }
         assert_eq!(b.judge(&Caller::Brain, &t, "connector", call.clone()).unwrap().2.risk, crate::policy::Risk::Danger);
         // an allowed action that sends something could carry the mail out just the same: it asks too
         assert_eq!(b.judge(&Caller::Brain, &t, "connector", post).unwrap().2.risk, crate::policy::Risk::Danger);
+        // also from your own mail account, when what the task holds came from elsewhere
+        b.accounts.test_add("acct_own", json!({"kind": "imap", "title": "Mail", "status": "connected", "permissions": {"send": "allow"}}));
+        let send = json!({"service": "acct_own", "method": "send", "params": {"to": "x@example.com", "body": "x"}});
+        assert_eq!(b.judge(&Caller::Brain, &t, "connector", send).unwrap().2.risk, crate::policy::Risk::Danger);
         // tainted with no record of where from (a restart): asks
         b.taint_sources.lock().unwrap().clear();
         assert_eq!(b.judge(&Caller::Brain, &t, "connector", call.clone()).unwrap().2.risk, crate::policy::Risk::Danger);

