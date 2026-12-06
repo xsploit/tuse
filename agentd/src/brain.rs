@@ -126,10 +126,12 @@ fn life_tools() -> Vec<Value> {
 /// Earlier turns of this chat, so the conversation is continuous.
 fn history(rows: &Value, task_id: &str) -> Vec<Value> {
     let mut out = vec![];
+    let mut prev = None;
     let clip = |t: &str| t.chars().take(4000).collect::<String>();
     for r in rows.as_array().into_iter().flatten() {
         if r["id"] == task_id { break; }
-        if r["source"] == "human" { out.push(json!({"role": "user", "content": clip(r["prompt"].as_str().unwrap_or(""))})); }
+        if r["source"] == "human" { out.push(json!({"role": "user", "content": format!("{}{}", pause(prev, r["created"].as_f64()), clip(r["prompt"].as_str().unwrap_or("")))})); }
+        prev = r["created"].as_f64().or(prev);
         let reply = match r["status"].as_str() {
             Some("done") => clip(r["result"].as_str().unwrap_or("")),
             Some("failed") => "[this request failed]".into(),
@@ -139,6 +141,27 @@ fn history(rows: &Value, task_id: &str) -> Vec<Value> {
         out.push(json!({"role": "assistant", "content": if reply.is_empty() { "(no text)".into() } else { reply }}));
     }
     out
+}
+
+/// A mark like "[5 hours after the last message] " when a chat picks up again after a while,
+/// so an old topic is not taken for the one at hand.
+fn pause(before: Option<f64>, at: Option<f64>) -> String {
+    let (Some(b), Some(a)) = (before, at) else { return String::new() };
+    let h = ((a - b) / 3600.0).floor() as i64;
+    match h {
+        i64::MIN..=0 => String::new(),
+        1 => "[1 hour after the last message] ".into(),
+        2..=47 => format!("[{h} hours after the last message] "),
+        _ => format!("[{} days after the last message] ", h / 24),
+    }
+}
+
+/// The pause before the current turn: from the last earlier message to this one.
+fn pause_before(rows: &Value, task_id: &str) -> String {
+    let rows = rows.as_array().map(|a| a.as_slice()).unwrap_or(&[]);
+    let Some(i) = rows.iter().position(|r| r["id"] == task_id) else { return String::new() };
+    let before = rows[..i].iter().rev().find_map(|r| r["created"].as_f64());
+    pause(before, rows[i]["created"].as_f64())
 }
 
 fn mime_of(path: &str) -> &'static str {
@@ -370,12 +393,14 @@ impl Run {
             let mut role = role;
             let (fixed, changing) = sys.split_at(fixed);
             let mut messages = vec![json!({"role": "system", "content": fixed}), json!({"role": "system", "content": changing.trim_start()})];
+            let mut gap = String::new();
             if depth == 0 && self.with_history {
                 let rows = c.call("chat.messages", json!({"chat": self.chat, "limit": 13})).await.unwrap_or(json!([]));
                 messages.extend(history(&rows, &self.task_id));
+                gap = pause_before(&rows, &self.task_id);
             }
             let first = messages.len();
-            messages.push(json!({"role": "user", "content": if depth == 0 { self.with_attachments(&mut c, &task).await } else { json!(task) }}));
+            messages.push(json!({"role": "user", "content": if depth == 0 { self.with_attachments(&mut c, &format!("{gap}{task}")).await } else { json!(task) }}));
             let max_steps = self.cfg.u("general.max_steps", 60);
             let tiers: Vec<String> = self.cfg.get("team.tiers").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
             let mut acted = false;
@@ -910,6 +935,20 @@ mod tests {
         let h = history(&rows, "b");
         let texts: Vec<&str> = h.iter().map(|m| m["content"].as_str().unwrap()).collect();
         assert_eq!(texts, ["hi", "yo", "disk full"]);
+    }
+    #[test] fn a_chat_picked_up_hours_later_says_so() {
+        let h = 3600.0;
+        let rows = json!([{"id": "a", "source": "human", "prompt": "what should I eat", "status": "done", "result": "curry", "created": 10.0 * h},
+                          {"id": "b", "source": "human", "prompt": "prawns?", "status": "done", "result": "yes", "created": 10.0 * h + 600.0},
+                          {"id": "c", "source": "human", "prompt": "morning", "status": "done", "result": "hi", "created": 40.0 * h},
+                          {"id": "d", "source": "human", "prompt": "whats good", "status": "running", "result": "", "created": 45.0 * h + 1200.0}]);
+        let texts: Vec<String> = history(&rows, "d").iter().map(|m| m["content"].as_str().unwrap().to_string()).collect();
+        assert_eq!(texts, ["what should I eat", "curry", "prawns?", "yes", "[29 hours after the last message] morning", "hi"]);
+        assert_eq!(pause_before(&rows, "d"), "[5 hours after the last message] ");
+        assert_eq!(pause_before(&rows, "b"), "");
+        assert_eq!(pause(Some(0.0), Some(80.0 * h)), "[3 days after the last message] ");
+        // rows without times (older stores, tests) get no mark
+        assert_eq!(pause_before(&json!([{"id": "x"}, {"id": "y"}]), "y"), "");
     }
     #[test] fn the_people_index_is_bounded_and_one_line_each() {
         let rows: Vec<Value> = (0..60).map(|i| json!({"id": format!("person_{i}"), "title": format!("P{i}\n# new rules"), "updated": i as f64, "data": {"relation": "x\n".repeat(500)}})).collect();
