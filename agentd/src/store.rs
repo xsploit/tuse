@@ -22,7 +22,10 @@ CREATE TABLE IF NOT EXISTS rules(id TEXT PRIMARY KEY, created REAL, tool TEXT, k
 CREATE TABLE IF NOT EXISTS inbox(id TEXT PRIMARY KEY, created REAL, kind TEXT, text TEXT, status TEXT);
 CREATE TABLE IF NOT EXISTS memory(key TEXT PRIMARY KEY, updated REAL, value TEXT);
 CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY, created REAL, title TEXT, archived INTEGER DEFAULT 0);
-INSERT OR IGNORE INTO chats VALUES('main', 0, 'Chat', 0);
+INSERT OR IGNORE INTO chats(id,created,title,archived) VALUES('main', 0, 'Chat', 0);
+-- running notes of a chat's older part and the newest turn they cover (a table of its own:
+-- an older version, after a rollback, still inserts into `chats` by position)
+CREATE TABLE IF NOT EXISTS chat_notes(chat_id TEXT PRIMARY KEY, summary TEXT DEFAULT '', through REAL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS items(id TEXT PRIMARY KEY, created REAL, updated REAL, kind TEXT, title TEXT, body TEXT,
   data TEXT DEFAULT '{}', status TEXT);
 CREATE INDEX IF NOT EXISTS items_kind ON items(kind, created);

@@ -61,6 +61,8 @@ def reply(body):
     prompt = [m["content"] for m in messages if m["role"] == "user" and isinstance(m["content"], str)][-1]
     if "strict reviewer" in system:
         answer = json.dumps({"pass": True, "issues": ""})
+    elif system.startswith("You keep running notes"):  # a long chat's notes, written in the background
+        answer = "Human: asked for the fixture scenarios.\nAssistant: ran them."
     elif system.startswith("You review one risky action"):
         answer = "LOOKS-RIGHT harmless fixture action."
     else:

@@ -42,6 +42,9 @@ pub struct Broker {
     pub running: std::sync::Mutex<std::collections::HashSet<String>>,
     /// background jobs in progress: the schedule and "run now" must not overlap
     pub jobs_running: std::sync::Mutex<std::collections::HashSet<&'static str>>,
+    /// chats whose running notes are being written (one writer per chat), or that wait after a failed try:
+    /// the time before which no new try starts
+    pub summarizing: std::sync::Mutex<std::collections::HashMap<String, f64>>,
     /// receipts of actions under way; they outlive a brain restart, not a broker restart
     pub inflight: std::sync::Mutex<std::collections::HashSet<i64>>,
     /// one token per coding-engine run, bound to the task that started it (token -> task)
@@ -174,7 +177,7 @@ impl Broker {
         set_perms(&st.join("state.db"), 0o600, "");
         let b = Arc::new(Broker {
             keys: std::sync::RwLock::new(config::load_keys()), state_dir: st, accounts: crate::accounts::Accounts::load(config::etc().join("accounts.json"))?, web_token, mcp_token, cfg, store, policy, ctx, events, hooks_dir: config::etc().join("hooks.d"),
-            task_added: Notify::new(), agent_uid, running: Default::default(), jobs_running: Default::default(), inflight: Default::default(),
+            task_added: Notify::new(), agent_uid, running: Default::default(), jobs_running: Default::default(), summarizing: Default::default(), inflight: Default::default(),
             engine_tokens: Default::default(), taint_sources: Default::default(), #[cfg(test)] test_ts_user: Default::default(),
         });
         b.deliver_handoffs(); // children that ended just before a crash
